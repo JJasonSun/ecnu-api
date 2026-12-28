@@ -6,6 +6,7 @@ import json
 import sys
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import URLError
@@ -176,7 +177,7 @@ class RedactionTest(unittest.TestCase):
 
 class DefaultsTest(unittest.TestCase):
     def test_environment_does_not_override_credit_cap(self) -> None:
-        with patch.dict(smoke_test.os.environ, {"MAX_TEST_CREDITS": "999"}):
+        with patch.object(smoke_test.os, "environ", {**smoke_test.os.environ, "MAX_TEST_CREDITS": "999"}):
             self.assertEqual(smoke_test._default_max_credits(), smoke_test.DEFAULT_MAX_CREDITS)
 
 
@@ -783,6 +784,39 @@ class PreflightMatcherTest(unittest.TestCase):
         summary = smoke_test.summarize_response("chat", response)
         self.assertEqual(summary["usage_counters"], shape["usage_counters"])
 
+    def test_plus_pricing_and_beijing_peak_boundaries(self) -> None:
+        plus = self.case("chat_basic_ecnu_plus")
+        usage = {"usage_counters": {
+            "prompt_tokens": 100_000, "prompt_tokens_details": {"cached_tokens": 90_000},
+            "completion_tokens": 1000, "reasoning_tokens": 400,
+            "completion_tokens_details": {"reasoning_tokens": 400},
+        }}
+        self.assertAlmostEqual(smoke_test._dialog_allowance("ecnu-plus", {"max_tokens": 1000}), 0.32)
+        for day, hour, minute, factor in (
+            (27, 23, 59, 1), (28, 0, 0, 2), (28, 13, 59, 2), (28, 14, 0, 1),
+            (26, 6, 0, 1), (27, 6, 0, 1),
+        ):
+            instant = datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+            with self.subTest(instant=instant):
+                self.assertEqual(smoke_test.price_multiplier(plus, instant), factor)
+                credits, _ = smoke_test.estimate_consumed_credits(plus, 200, usage, multiplier=factor)
+                self.assertAlmostEqual(credits, 1.84 * factor)
+        peak = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
+        for case_id in ("anthropic_opus_mapping", "responses_plus_basic", "openai_sdk_chat"):
+            self.assertEqual(smoke_test.price_multiplier(self.case(case_id), peak), 2)
+        for case_id in ("openai_sdk_embedding", "rerank_default", "decision_three_types",
+                        "tts_xiayu_pcm", "image_generation_documented"):
+            self.assertEqual(smoke_test.price_multiplier(self.case(case_id), peak), 1)
+
+    def test_peak_reservation_stops_before_sending(self) -> None:
+        spec = replace(self.case("chat_basic_ecnu_plus"), custom_executor=lambda *_: self.fail("sent"))
+        peak = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
+        with smoke_test.temporary_artifacts() as directory:
+            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(spec.estimated_credits))
+            record = smoke_test.run_one(context, spec, at=peak)
+        self.assertEqual(record["result"], "skipped")
+        self.assertTrue(context.budget.exhausted)
+
     def test_embedding_and_rerank_prices_distinguish_multimodal_models(self) -> None:
         for case_id, model, expected in (
             ("embedding_scalar", "ecnu-embedding-small", 0.05),
@@ -843,6 +877,41 @@ class PreflightMatcherTest(unittest.TestCase):
             self.assertIn("free", basis)
         self.assertIn("ecnu-decision", smoke_test.DOCUMENTED_MODELS)
 
+    def test_effort_controls_distinguish_chat_and_compatibility_inputs(self) -> None:
+        for tier in ("low", "high", "xhigh"):
+            spec = self.case("effort_" + tier + "_ecnu_plus")
+            payload = spec.payload_factory(None)
+            self.assertEqual(payload["thinking"], {"type": "enabled"})
+            self.assertEqual(payload["reasoning_effort"], tier)
+            self.assertEqual(spec.expected_statuses, (200,))
+            self.assertIn(", ".join(smoke_test.PLUS_CHAT_TIERS), spec.documented_expectation)
+            shape = {"choice_count": 1, "content_present": True, "usage_keys": ["completion_tokens"]}
+            self.assertFalse(smoke_test.case_response_matches(spec, 200, shape))
+            self.assertTrue(smoke_test.case_response_matches(spec, 200, {
+                **shape, "usage_counters": {"reasoning_tokens": 3},
+            }))
+        for tier in ("medium", "max"):
+            spec = self.case("effort_" + tier + "_ecnu_plus")
+            self.assertEqual(spec.payload_factory(None)["reasoning_effort"], tier)
+            self.assertNotIn(200, spec.expected_statuses)
+        for protocol, field in (("responses", "reasoning"), ("anthropic", "output_config")):
+            spec = self.case(protocol + "_plus_effort_medium")
+            self.assertEqual(spec.payload_factory(None)[field]["effort"], "medium")
+            self.assertEqual(spec.expected_statuses, (200,))
+        for model in ("ecnu_max", "ecnu_plus"):
+            only = self.case("effort_only_" + model).payload_factory(None)
+            disabled = self.case("effort_disabled_" + model).payload_factory(None)
+            self.assertNotIn("thinking", only)
+            self.assertEqual(disabled, {**only, "thinking": {"type": "disabled"}})
+
+    def test_invalid_effort_checks_native_tiers_when_reported(self) -> None:
+        spec = self.case("effort_invalid_ecnu_plus")
+        for middle, expected in (("medium", False), ("high", True)):
+            payload = {"detail": {"native_allowed": ["low", middle, "xhigh"]}}
+            response = smoke_test.HttpResult(422, {}, json.dumps(payload).encode())
+            shape = smoke_test.summarize_response(spec.response_kind, response)
+            self.assertEqual(smoke_test.case_response_matches(spec, 422, shape), expected)
+
     def test_effort_only_cases_treat_reasoning_tokens_as_thinking(self) -> None:
         def shape(usage):  # type: ignore[no-untyped-def]
             body = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": usage}
@@ -852,6 +921,8 @@ class PreflightMatcherTest(unittest.TestCase):
         for case_id, usage in (
             ("effort_only_ecnu_plus", {"completion_tokens": 9, "reasoning_tokens": 7}),
             ("effort_only_ecnu_max", {"completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 7}}),
+            ("effort_disabled_ecnu_plus", {"reasoning_tokens": 7}),
+            ("effort_disabled_ecnu_max", {"completion_tokens_details": {"reasoning_tokens": 7}}),
         ):
             with self.subTest(case_id=case_id):
                 spec = self.case(case_id)
@@ -942,6 +1013,9 @@ class PreflightMatcherTest(unittest.TestCase):
             "usage_keys": ["input_tokens"],
         }
         self.assertTrue(smoke_test.case_response_matches(none, 200, base))
+        counters = {"output_tokens_details": {"reasoning_tokens": 3}}
+        self.assertFalse(smoke_test.case_response_matches(none, 200, {**base, "usage_counters": counters}))
+        self.assertTrue(smoke_test.case_response_matches(low, 200, {**base, "usage_counters": counters}))
         self.assertFalse(smoke_test.case_response_matches(low, 200, base))
         self.assertTrue(
             smoke_test.case_response_matches(
@@ -951,6 +1025,27 @@ class PreflightMatcherTest(unittest.TestCase):
         headers = smoke_test._headers("anthropic", "test-key") or {}
         self.assertIn("Authorization", headers)
         self.assertNotIn("x-api-key", headers)
+
+    def test_anthropic_effort_accepts_counters_without_thinking_blocks(self) -> None:
+        none = self.case("anthropic_effort_none")
+        low = self.case("anthropic_effort_low")
+        for tokens in (0, 3):
+            body = {"content": [{"type": "text", "text": "ok"}], "usage": {"reasoning_tokens": tokens}}
+            shape = smoke_test.summarize_response("anthropic", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+            self.assertEqual(smoke_test.case_response_matches(none, 200, shape), tokens == 0)
+            self.assertEqual(smoke_test.case_response_matches(low, 200, shape), tokens > 0)
+
+    def test_effort_allowances_include_input_even_at_full_output(self) -> None:
+        for name in ("anthropic_plus_effort_medium", "anthropic_effort_low",
+                     "effort_only_ecnu_plus", "effort_only_ecnu_max"):
+            spec = self.case(name)
+            usage = {"input_tokens": 64, "output_tokens": spec.payload_factory(None)["max_tokens"]}
+            for multiplier in (1, 2):
+                with self.subTest(name=name, multiplier=multiplier):
+                    estimate, _ = smoke_test.estimate_consumed_credits(
+                        spec, 200, {"usage_counters": usage}, multiplier=multiplier
+                    )
+                    self.assertGreaterEqual(spec.estimated_credits * multiplier, estimate)
 
     def test_selected_sdk_cases_are_strict_required(self) -> None:
         selected = [
@@ -1196,7 +1291,7 @@ class EvidenceAndProfileTest(unittest.TestCase):
                     payload = None
             self.assertGreaterEqual(
                 case.estimated_credits + 1e-9,
-                smoke_test._minimum_output_credit(case.model, payload),
+                smoke_test._dialog_allowance(case.model, payload),
                 case.case_id,
             )
 
@@ -1257,21 +1352,25 @@ class EvidenceAndProfileTest(unittest.TestCase):
         self.assertTrue(all(not case.required for case in selected[3:]))
         self.assertEqual(selected[-1].case_id, "tts_extended_voice_sample")
 
-    def test_all_profile_budget_keeps_required_billable_cases(self) -> None:
-        budget = smoke_test.CreditBudget(limit=50.0)
-        allowed: list[str] = []
-        skipped: list[str] = []
-        for case in smoke_test.build_cases():
-            if budget.reserve(case.estimated_credits):
-                allowed.append(case.case_id)
-            elif case.estimated_credits:
-                skipped.append(case.case_id)
-        self.assertIn("tts_xiayu_pcm", allowed)
-        self.assertIn("tts_invalid_voice", allowed)
-        self.assertIn("image_generation_documented", allowed)
-        self.assertIn("tts_liwa_mp3", skipped)
-        self.assertIn("tts_extended_voice_sample", skipped)
-        self.assertLessEqual(budget.reserved, budget.limit)
+    def test_all_profile_default_budget_at_peak_and_off_peak(self) -> None:
+        cases = smoke_test.build_cases()
+        for hour, peak in ((1, True), (15, False)):  # Monday 09:00 and 23:00 Beijing
+            at = datetime(2026, 12, 28, hour, tzinfo=timezone.utc)
+            with self.subTest(peak=peak):
+                budget = smoke_test.CreditBudget(limit=smoke_test.DEFAULT_MAX_CREDITS)
+                self.assertEqual(budget.limit, 50.0)
+                skipped = set()
+                for case in cases:
+                    allowance = case.estimated_credits * smoke_test.price_multiplier(case, at)
+                    if not budget.reserve(allowance):
+                        skipped.add(case.case_id)
+                self.assertNotIn("tts_xiayu_pcm", skipped)
+                self.assertNotIn("tts_invalid_voice", skipped)
+                self.assertIn("tts_liwa_mp3", skipped)
+                self.assertIn("tts_extended_voice_sample", skipped)
+                required = {case.case_id for case in cases if case.required}
+                self.assertEqual(skipped & required, {"image_generation_documented"} if peak else set())
+                self.assertLessEqual(budget.reserved, budget.limit)
 
     def test_legacy_flags_map_without_enabling_billable_profile(self) -> None:
         parser = smoke_test.build_parser()

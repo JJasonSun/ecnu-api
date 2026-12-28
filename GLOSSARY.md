@@ -17,7 +17,7 @@ Terms used across the skill, its maintenance rules and pull requests.
 | **Routing table** | The single task → official page → local help table in `SKILL.md`. |
 | **Audit** | The read-only check of an existing integration in `references/audit.md`. |
 | **Primary model** | `ecnu-plus` or `ecnu-max`. Older names such as `ecnu-reasoner` are **aliases**. |
-| **Effort tier** | A `reasoning_effort` value; valid tiers differ per primary model. |
+| **Effort tier** | A thinking intensity. The request field and accepted values depend on protocol and model. |
 | **Credits** | ECNU's billing unit; personal tokens share a rolling 7-day pool. |
-| **Peak hours** | The weekday daytime window when token prices double. |
+| **Peak hours** | The [Beijing time window](https://developer.ecnu.edu.cn/vitepress/llm/limit.html) when chat token prices double. |
 | **Side-effect-free call** | A request safe to resend (embedding, rerank, decision); chat, image and TTS are not. |

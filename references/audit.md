@@ -22,29 +22,30 @@ library and whether it runs in a loop, worker or request handler.
 Severity is the consequence, not the effort to fix:
 **breaks** fails today; **load** fails or double-charges under concurrency or
 network trouble; **silent** returns wrong or costly results without an error;
-**cleanup** works but is outdated.
+**cleanup** works but is outdated. **security** exposes credentials or
+uses them outside their intended scope.
 
 | Severity | Check | Look for | Fix | Evidence |
 |---|---|---|---|---|
 | breaks | Anthropic path on the OpenAI base | `/open/api/v1/anthropic`, `/v1/v1/messages` | Use the Anthropic base `https://chat.ecnu.edu.cn/open/api/anthropic` | [SKILL](../SKILL.md#start-with-a-working-connection) |
-| breaks | Effort tier invalid for the model | `reasoning_effort`, `output_config`, `reasoning.effort` values; one setting shared by both models | The chosen model's tiers in the [snapshot](models.md#current-model-snapshot); a separate setting per model | [troubleshooting](troubleshooting.md#start-from-the-symptom) |
-| breaks | `[1m]` model suffix | `ecnu-max[1m]`, client options that append it | Plain `ecnu-max` | [troubleshooting](troubleshooting.md#start-from-the-symptom) |
+| breaks | Rejected effort | Check the outgoing field, protocol and model together. A mapped `medium` can be valid on Responses or Messages | Use the corresponding protocol's supported values. Flag accepted but undocumented tiers as uncertain | [effort recipe](examples.md#thinking-and-tool-history) |
 | breaks | Decision request shape | `"type": "bool"`, top-level `instructions`, `/chat/completions` with `ecnu-decision` | `noul`, per-question `instructions`, `POST /systemone` | [decision recipe](examples.md#structured-decision) |
-| breaks | Undocumented model | Model IDs absent from the [snapshot](models.md#current-model-snapshot), such as `ecnu-music` | A documented model | [troubleshooting](troubleshooting.md#start-from-the-symptom) |
+| silent | Model selected by discovery alone | ID absent from the [official model table](https://developer.ecnu.edu.cn/vitepress/llm/model.html) | Verify aliases and endpoint support before changing a working integration | [model boundaries](models.md#ecnu-specific-boundaries) |
 | load | SDK default retries | `OpenAI(`, `AsyncOpenAI(`, `Anthropic(`, `ChatOpenAI(` without `max_retries=0` | Disable, then retry per the table | [retries](engineering.md#retries-follow-side-effects-not-status-codes) |
 | load | Retry wrappers around chat, image or TTS | `tenacity`, `backoff`, `@retry`, hand-written loops around those calls | Retry only embedding, rerank, decision and `429`, a bounded number of times | [retries](engineering.md#retries-follow-side-effects-not-status-codes) |
 | load | Unbounded parallel calls | `asyncio.gather`, `ThreadPoolExecutor`, `Promise.all`, worker pools calling chat | One limiter per model at or below its cap, shared across processes | [concurrency](engineering.md#concurrency) |
-| load | Personal token behind a shared service | One personal key serving a course, department or production system | Request a separate production quota pool (see the [quota page](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)) | [cost](engineering.md#cost) |
+| security | Personal token behind a shared service | One personal key serving a course, department or production system | Check eligibility for a dedicated production token | [developer agreement](https://developer.ecnu.edu.cn/vitepress/llm/tos.html) |
 | load | Missing or short timeouts | Clients without `timeout`; decision calls under 190 s | Explicit timeouts; stream long chat | [timeouts](engineering.md#timeouts-and-streaming) |
 | load | Error parsing assumes JSON | `.json()` on error responses, `error["message"]` without checks | Parse `detail`, `error` and plain text | [errors](engineering.md#responses-you-should-not-over-trust) |
-| silent | Effort sent with thinking off | `reasoning_effort` without `thinking`, or alongside `thinking: disabled` | Omit effort when thinking is off | [troubleshooting](troubleshooting.md#start-from-the-symptom) |
+| silent | Unexpected thinking | Chat Completions sends `reasoning_effort` without `thinking` | Omit effort if thinking should be off. Check explicit disable separately | [troubleshooting](troubleshooting.md#start-from-the-symptom) |
 | silent | Limits not enforced locally | Embedding or rerank text without a length check; `temperature` above 1 | Validate before sending | [engineering](engineering.md#validate-locally-what-the-server-accepts) |
 | silent | Mixed embedding spaces | Index and query built with different embedding models or dimensions | Re-embed with one model and dimension | [models](models.md#current-model-snapshot) |
-| silent | Thinking history or usage misread | Assistant messages rebuilt by hand; reasoning tokens read from one `usage` field | Keep the returned message; read all counters | [recipe](examples.md#thinking-and-tool-history) |
+| silent | Thinking history or usage misread | Rebuilt assistant messages, missing or double-counted reasoning | Preserve the tool exchange and count reasoning once | [recipe](examples.md#thinking-and-tool-history), [usage fields](engineering.md#responses-you-should-not-over-trust) |
 | silent | Image URLs stored as assets | Saving `url` results without downloading | Download within 24 h or request `b64_json` | [image recipe](examples.md#image-generation-and-editing) |
 | silent | Response model asserted | `response.model ==` the requested name | Log it; do not assert | [models](models.md#ecnu-specific-boundaries) |
-| silent | Peak-hour batch jobs | Scheduled chat batches on weekday daytime | Run off-peak; keep a stable prompt prefix for caching | [cost](engineering.md#cost) |
-| cleanup | Historical aliases | `ecnu-reasoner`, `ecnu-reasoner-lite`, `ecnu-turbo`, `ecnu-vl`, `InnoSpark`, `educhat-`, `ChatECNU`, `gpt-4` | Primary model plus explicit `thinking` | [models](models.md#current-model-snapshot) |
+| silent | Peak-hour batch jobs | Compare scheduled times in Beijing with the current peak window, including evenings | Schedule off-peak where possible. Check input, cache and output rates separately | [cost](engineering.md#cost) |
+| cleanup | Retired `[1m]` suffix | `ecnu-max[1m]`, client options that append it | Use plain `ecnu-max` and check the client's window setting | [Anthropic guide](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html) |
+| cleanup | Historical Chat Completions aliases | Check names such as `ecnu-reasoner` against the [alias table](https://developer.ecnu.edu.cn/vitepress/llm/model.html) | Preserve the effective model and thinking setting. For Responses and Messages, check their own mappings before migrating | [protocol guidance](examples.md#thinking-and-tool-history) |
 | security | Credentials in code or logs | `sk-` literals, logged headers or full requests, keys on the command line | Environment or secret manager; redact logs | [engineering](engineering.md#secrets-and-data) |
 
 Recheck the model snapshot and effort tiers against the official pages before

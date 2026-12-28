@@ -64,7 +64,7 @@ Open only the row you need. Official pages are under
 | Task | Official contract | Local help |
 |---|---|---|
 | Chat, streaming, tools, image input | [Chat Completions](https://developer.ecnu.edu.cn/vitepress/llm/api/completions.html) | [Thinking and tool history](references/examples.md#thinking-and-tool-history) |
-| Thinking switch and effort | [Thinking](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html) | Same recipe; tiers differ per model |
+| Thinking switch and effort | [Thinking](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html) | [Check the protocol and model](references/examples.md#thinking-and-tool-history) before changing effort |
 | JSON Schema or JSON object output | [Structured output](https://developer.ecnu.edu.cn/vitepress/llm/api/structuredoutput.html) | Check completion, parse raw JSON, validate the schema |
 | Responses-compatible client | [Responses](https://developer.ecnu.edu.cn/vitepress/llm/api/responses.html) | Check each advanced tool or event you rely on |
 | Anthropic SDK or client | [Anthropic API](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html) | [Anthropic recipe](references/examples.md#anthropic-sdk) |
@@ -73,7 +73,7 @@ Open only the row you need. Official pages are under
 | Rerank | [Rerank](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html) | [Multimodal retrieval](references/examples.md#multimodal-retrieval) |
 | Classification, yes/no judgment, scoring | [Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html) | [Decision recipe](references/examples.md#structured-decision): `/systemone`, not chat |
 | Generate or edit images | [Generation](https://developer.ecnu.edu.cn/vitepress/llm/api/imagegenerate.html), [editing](https://developer.ecnu.edu.cn/vitepress/llm/api/imageedit.html) | [Image recipe](references/examples.md#image-generation-and-editing) |
-| Text-to-speech | [Audio](https://developer.ecnu.edu.cn/vitepress/llm/api/audio.html) | [Troubleshooting](references/troubleshooting.md): non-JSON errors, missing PCM headers |
+| Text-to-speech | [Audio](https://developer.ecnu.edu.cn/vitepress/llm/api/audio.html) | Check status before decoding audio. Read rate, channels and bit depth for raw PCM |
 | Embed an iframe or link a prefilled question | [Embed](https://developer.ecnu.edu.cn/vitepress/llm/api/embediframe.html), [URL chat](https://developer.ecnu.edu.cn/vitepress/llm/api/urlchat.html) | Tickets are credentials; opening a submit link sends data |
 | Model choice, prices, quotas, data handling | [Models](https://developer.ecnu.edu.cn/vitepress/llm/model.html), [quota](https://developer.ecnu.edu.cn/vitepress/llm/limit.html) | [Model snapshot and account pages](references/models.md) |
 | Workers, batch jobs, retries, cost control | — | [Engineering](references/engineering.md) |
@@ -89,14 +89,15 @@ and say which value could not be rechecked.
 These behaviors break code that worked in a single test; details and evidence
 are in [engineering](references/engineering.md):
 
-- Concurrency is capped per user and model (`ecnu-max` 3, `ecnu-plus` 5);
-  extra requests get an immediate `429`. Limit in-flight requests per model.
+- Share a limiter across workers for each user and model. Check the
+  [current caps and peak hours](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
+  before scheduling a batch.
 - SDKs retry by default; set `max_retries=0` and retry only side-effect-free
   calls, because a resubmitted chat, image or TTS request can be charged twice.
-- Effort tiers differ per model, and an unsupported one returns a plain `500`.
-  Sending `reasoning_effort` alone turns thinking on.
-- The service silently accepts some over-limit input; validate it locally.
-- Token prices double during weekday daytime peak hours; run batches off-peak.
+- In Chat Completions, omit `reasoning_effort` when thinking should be off.
+  Sending effort alone can trigger [billable reasoning](references/troubleshooting.md#start-from-the-symptom).
+- Validate limits locally. A successful request can still contain an
+  undocumented tier or overlong input.
 
 ## Execution boundary
 
@@ -107,7 +108,7 @@ prompts or reasoning. Missing permission blocks the request, not offline work.
 
 For a live check, use synthetic input, run serially, and pick the smallest
 [runner case](references/troubleshooting.md#run-a-live-check). Its 50-credit
-default is a ceiling, not permission to spend. Never automatically repeat a
+default caps planned requests and grants no permission to spend. Never automatically repeat a
 possibly accepted POST after a timeout or dropped connection.
 
 Finish with the requested code or answer and state what was actually checked.

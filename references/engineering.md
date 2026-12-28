@@ -1,22 +1,19 @@
 # Production engineering
 
 Read this when an integration moves beyond a single test call: workers, batch
-jobs, retries, cost control, or error handling. Numbers marked *documented*
-come from the official pages linked in [models.md](models.md) and can change;
-recheck them before hard-coding. Items marked *observed* come from
-live checks listed in [troubleshooting](troubleshooting.md).
+jobs, retries, cost control, or error handling. Recheck
+[account limits](models.md#account-pages) before hard-coding values.
 
 ## Concurrency
 
-*Documented:* each user may have at most 3 in-flight requests on `ecnu-max`
-and 5 on `ecnu-plus`, counted per model; the next one gets `429` immediately.
-The cap is per user, not per key or per process, so several keys of one
-account and several workers share it.
+ECNU [limits concurrent chat requests](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
+per user and model. Excess calls receive `429` immediately. Budget across
+all workers and keys of the user. Do not assume extra keys increase capacity.
 
 - Gate each model with its own limiter sized at or below the cap. With several
   processes, use one shared limiter (or give each process a fixed share);
   a per-process semaphore alone oversubscribes.
-- Other endpoints publish no cap. Run embedding, rerank, image, TTS and decision
+- For endpoints without a published cap, run embedding, rerank, image, TTS and decision
   calls serially or with low parallelism and treat `429` as the limit signal.
 
 ## Retries follow side effects, not status codes
@@ -26,15 +23,17 @@ on timeouts). Set `max_retries=0` and decide per request:
 
 | Failure | Action |
 |---|---|
-| `400` / `422` | Fix the request; `422` carries a `detail` list |
-| `401` | Check the model name first: unsupported models return `401` (*observed*) |
+| `400` / `422` | Inspect `detail` or `error` and fix the request |
+| `401` / `403` | Check the [token and IP allowlist](https://developer.ecnu.edu.cn/vitepress/llm/error.html). For [Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html), verify model assignment too |
+| `404` | Check the base URL, endpoint and requested model name |
 | `429` | Wait for an in-flight request to finish, then retry a few times with jittered backoff; if it persists, stop and check the 7-day quota |
-| Plain-text `500` right after an unusual parameter | Likely invalid input (*observed* for unsupported effort and TTS voice); do not retry unchanged |
 | Timeout, dropped connection or `5xx` on embedding, rerank or decision | A bounded retry is safe (no side effects); embedding and rerank are charged per attempt |
-| Same on chat, image or TTS | Do not resubmit automatically: the request may have completed and been charged (image: 30 credits) |
+| Same on chat, image or TTS | Do not resubmit automatically. The request may have completed and been charged |
 
-The docs do not define a body that distinguishes concurrency `429` from quota
-exhaustion; use your in-flight count and the usage dashboard.
+For `429`, compare your in-flight count with the usage dashboard. After a
+timeout, use the [running request controls](https://developer.ecnu.edu.cn/vitepress/llm/release.html)
+to check or stop your pending work. A missing entry or a stop action cannot
+confirm how much was billed.
 
 `classify_failure` encodes this table for a direct-HTTP client. `endpoint` is
 the path after the API base, such as `/chat/completions`; `attempt` counts
@@ -60,7 +59,7 @@ def classify_failure(endpoint, status, body, transport_error=False, attempt=0):
             return "check-account", summary + " (still 429 after retries; check the 7-day quota)"
         return "retry", summary + " (wait for an in-flight request to finish)"
     if status in (401, 403):
-        return "check-account", summary + " (verify the model name before rotating keys)"
+        return "check-account", summary + " (check token status, model access and IP allowlist)"
     return "fix-request", summary
 ```
 
@@ -70,49 +69,45 @@ Log `summary` after redaction; never retry in parallel.
 
 Set an explicit client timeout on every call. Thinking requests and long
 outputs can take minutes; stream interactive chat so the user sees progress
-and the connection is not idle. The decision gateway times out at about 180
-seconds (*documented*), so give it at least 190.
+and the connection is not idle. Allow for the [Decision gateway timeout](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html)
+plus network time. The recipe uses 190 seconds.
 
 ## Cost
 
-- *Documented:* `ecnu-max` and `ecnu-plus` token prices double on weekdays
-  08:00–18:00 Beijing time; weekends and public holidays are off-peak.
-  Fixed-price endpoints are unaffected. Schedule batch jobs off-peak.
-- *Documented:* cached input costs one tenth of uncached input. Keep a stable
-  prefix (system prompt, tool definitions, shared documents) and append the
-  variable part; `usage.prompt_tokens_details.cached_tokens` shows hits.
-- *Documented:* personal tokens share a rolling 7-day pool. Production systems
-  serving ECNU students and staff can request a separate pool (see the
-  [quota page](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)).
-- *Observed:* sending `reasoning_effort` alone enables thinking, which bills
-  reasoning as output. Omit it when thinking should be off.
+- Check the [current prices and Beijing peak window](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
+  before scheduling. Weekday evening jobs can still cost double. Apply the
+  multiplier to chat tokens only. Per-call prices stay fixed.
+- Estimate cache misses, cache hits and output separately. If cached tokens
+  are a subset of total input, subtract them before pricing misses. Keep
+  shared instructions and tools at the beginning to improve prefix reuse.
+- Count reasoning once within output. Sending effort alone can
+  [trigger reasoning](troubleshooting.md#start-from-the-symptom).
+- For systems serving ECNU students and staff, check eligibility for a
+  [dedicated production token and quota](https://developer.ecnu.edu.cn/vitepress/llm/tos.html).
 
 ## Validate locally what the server accepts
 
-The service accepts some out-of-contract input without an error (*observed*):
-over-length embedding and rerank text, `temperature` above 1, and undocumented
-effort tiers on `ecnu-max`. Others fail as plain `500`. Enforce the documented
-limits before sending: text length per endpoint, sampling ranges, effort tiers
-per model (`ecnu-max`: `low`/`high`/`max`; `ecnu-plus`: `low`/`medium`/`xhigh`),
-and the documented voice list.
+Validate input length, sampling ranges and voices against the endpoint page.
+For [effort](examples.md#thinking-and-tool-history), select the protocol
+first, then the model. A [successful response](troubleshooting.md#start-from-the-symptom)
+cannot rule out truncation or parameter remapping.
 
 ## Responses you should not over-trust
 
-- Error bodies come in three shapes: `{"detail": "..."}` or a `detail` list,
-  `{"error": {...}}`, and plain text. Parse without assuming JSON.
-- The response `model` is a backend label (for example `qwen3.8-flash`); log
-  the requested model and do not assert equality.
-- Reasoning-token counts live in different `usage` fields (*observed*):
-  `ecnu-max` uses `completion_tokens_details.reasoning_tokens`, `ecnu-plus` a
-  top-level `reasoning_tokens`, Responses `output_tokens_details.reasoning_tokens`.
-  A reply can report reasoning tokens without `reasoning_content`; read all
-  three before concluding thinking was off.
-- A model listed by `/models` is not a supported contract (*observed*).
+- Parse errors defensively. Handle a string, object or list in `detail`,
+  a string or object in `error`, and non-JSON transport errors.
+- Record the requested model separately from the response label. Check
+  [documented capabilities](models.md#ecnu-specific-boundaries) before relying on a discovered ID.
+- Check `usage.reasoning_tokens`, `usage.completion_tokens_details.reasoning_tokens`
+  and `usage.output_tokens_details.reasoning_tokens` even when no reasoning text
+  is present. Treat repeated counts as alternative reports of the same work.
 
 ## Secrets and data
 
-Read the key from the environment or a secret manager. Never log
+Read the key from the environment or a secret manager. Use [separate keys](https://developer.ecnu.edu.cn/vitepress/llm/release.html)
+for independently deployed clients. For routine rotation, verify the new key
+on the protected endpoint before retiring the old one. Never log
 `Authorization`, image URLs, embed tickets or `reasoning_content`. Models run
 on campus servers, but the [security page](https://developer.ecnu.edu.cn/vitepress/llm/security.html)
-allows temporary cloud fallback; check it and the developer agreement before
+allows temporary cloud fallback. Check it and the [developer agreement](https://developer.ecnu.edu.cn/vitepress/llm/tos.html) before
 sending personal or confidential data.

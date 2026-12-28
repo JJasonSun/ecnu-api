@@ -170,7 +170,7 @@ Use the [decision contract](https://developer.ecnu.edu.cn/vitepress/llm/api/deci
 for classification, yes/no judgment or ordered scoring with `ecnu-decision`.
 It is not OpenAI-compatible: send JSON to `POST /systemone` on the OpenAI base,
 not through an SDK chat method. The token must have the model assigned; a `401`
-can mean that, not only a bad key. Contract checked 2026-11-23.
+can indicate a missing assignment or an invalid key.
 
 A request carries `model`, a non-null `state` (string or JSON object), and
 1–64 `questions` keyed by caller IDs. Each question has `type` and its own
@@ -255,22 +255,26 @@ for question_id, answer in answers.items():
 
 ## Thinking and tool history
 
-Use the [ECNU thinking contract](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html)
-and the wire format of the chosen endpoint. For Chat Completions, enable
-thinking through `thinking.type`; direct `reasoning_effort` uses `low` / `high` /
-`max` on `ecnu-max`, and `low` / `medium` / `xhigh` on `ecnu-plus`. Effort applies
-when thinking is enabled; thinking defaults to off. Pass ECNU extensions through
-`extra_body` with the OpenAI SDK. Do not substitute upstream template switches
-or silently map an unsupported tier between models.
+Check the outgoing protocol before validating effort:
 
-For clients that cannot send `thinking`, the documented compatibility alias
-`ecnu-reasoner` defaults to enabled thinking on `ecnu-max`.
+- [Chat Completions](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html)
+  uses `thinking.type` and `reasoning_effort`. Enable thinking explicitly
+  and use the model's [native tiers](models.md#current-model-snapshot).
+  With the OpenAI SDK, pass ECNU extensions through `extra_body`.
+  To keep thinking off, omit effort and set `thinking.type` to `disabled`
+  if a client might inject defaults. Sending effort alone can
+  [trigger reasoning](troubleshooting.md#start-from-the-symptom).
+  For Chat Completions clients that cannot send `thinking`, the
+  [alias](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
+  `ecnu-reasoner` enables thinking on `ecnu-max`.
+- [Responses](https://developer.ecnu.edu.cn/vitepress/llm/api/responses.html)
+  uses `reasoning.effort` and [Anthropic Messages](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
+  uses `output_config.effort`. Both map client tiers per model. Keep a
+  documented client value such as `medium` when migrating a compatible
+  client. Use the chosen protocol's model names and mappings. Recheck
+  the tier if switching to Chat Completions.
 
-Validate effort per model before sending. The service currently returns a
-plain `500` for `minimal` / `high` / `max` on `ecnu-plus`, accepts undocumented
-tiers on `ecnu-max`, and enables thinking when `reasoning_effort` is sent
-without `thinking` ([observations](troubleshooting.md#start-from-the-symptom)).
-So omit `reasoning_effort` whenever thinking should be off.
+HTTP success shows acceptance. It cannot establish which tier ran.
 
 For a tool exchange, append the complete actual assistant message before the
 matching tool results. ECNU documents preserving `reasoning_content` for
@@ -338,9 +342,8 @@ if message.stop_reason != "end_turn" or not text:
 print(text)
 ```
 
-Use plain model names: the docs retired the `[1m]` suffix, and it currently
-returns `401` ([observation](troubleshooting.md#start-from-the-symptom)). The SDK's
-`api_key` sends `x-api-key`; both it and `Authorization: Bearer` (the docs'
-`ANTHROPIC_AUTH_TOKEN`) were accepted on 2026-11-23 (runner cases
-`anthropic_sdk_plus`, `anthropic_plus`). Effort values are mapped per model as
-the Anthropic page documents; do not remap them yourself.
+Use plain model names. The [Anthropic guide](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
+retired the `[1m]` suffix. A client that compacts context early may need
+its own [window setting](https://developer.ecnu.edu.cn/vitepress/llm/agent/claude-code.html).
+The SDK's `api_key` sends `x-api-key`. The guide's `ANTHROPIC_AUTH_TOKEN`
+uses `Authorization: Bearer`. Test the path your client actually uses.

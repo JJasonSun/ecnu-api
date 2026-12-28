@@ -5,11 +5,13 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from email import policy
 from email.parser import BytesParser
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,6 +85,27 @@ class RepositoryValidatorHelpersTest(unittest.TestCase):
         )
         self.assertNotIn("binary.dat", names)
 
+    def test_git_ignore_excludes_only_untracked_secrets(self) -> None:
+        # A hook can point Git at the caller's index even with cwd set to the fixture.
+        # Give init, add and the validator's real ls-files the same isolated environment.
+        git_env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("GIT_") or key.startswith("GIT_CONFIG_")
+        }
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(subprocess, "run", partial(subprocess.run, env=git_env)):
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / ".gitignore").write_text(".env*\n", encoding="utf-8")
+            for name in (".env", ".env.tracked"):
+                (root / name).write_text("TEST_KEY=placeholder\n", encoding="utf-8")
+            subprocess.run(["git", "add", "--force", "--", ".env.tracked"], cwd=root, check=True)
+            self.assertTrue((root / ".git" / "index").is_file())
+            scanned = validate_skill.iter_repository_files(root)
+            self.assertNotIn(root / ".env", scanned)
+            self.assertIn(root / ".env.tracked", scanned)
+            self.assertTrue(validate_skill.is_forbidden_artifact(Path(".env.tracked")))
+
     def test_broken_links_and_anchors_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -127,7 +150,8 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.png"
             source.write_bytes(image_bytes)
-            with patch.dict(os.environ, {"ECNU_API_KEY": "test-key"}), \
+            # Restoring the whole process environment loses empty Git settings on Windows.
+            with patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}), \
                     patch("requests.sessions.Session.send", side_effect=send):
                 for index, body in enumerate(bodies):
                     with self.subTest(body=index):
@@ -199,7 +223,8 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             response._content = json.dumps(body).encode()
             return response
 
-        with patch.dict(os.environ, {"ECNU_API_KEY": "test-key"}),                 patch("requests.sessions.Session.send", side_effect=send):
+        with patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}), \
+                patch("requests.sessions.Session.send", side_effect=send):
             for index in range(len(bodies)):
                 with self.subTest(body=index):
                     namespace = {"state": "Submitted answer: 3", "questions": questions}
@@ -232,6 +257,8 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             (("/systemone", 504, b'{"detail": "timeout"}'), "retry"),
             (("/chat/completions", 429, b'{"detail": "busy"}'), "retry"),
             (("/chat/completions", 401, '{"detail": "x"}'), "check-account"),
+            (("/chat/completions", 404, b'{"detail":{"type":"model_not_found"}}'), "fix-request"),
+            (("/chat/completions", 422, b'{"detail":{"type":"invalid_reasoning_effort"}}'), "fix-request"),
             (("/chat/completions", 422, b'{"detail": []}'), "fix-request"),
             (("/audio/speech", 400, b"bad"), "fix-request"),
         ]

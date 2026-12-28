@@ -29,7 +29,7 @@ import time
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 from urllib.error import HTTPError, URLError
@@ -41,6 +41,13 @@ ANTHROPIC_BASE = "https://chat.ecnu.edu.cn/open/api/anthropic"
 ANTHROPIC_MESSAGES_URL = ANTHROPIC_BASE + "/v1/messages"
 STATUS_URL = "https://chat.ecnu.edu.cn/status"
 DEFAULT_MAX_CREDITS = 50.0
+# https://developer.ecnu.edu.cn/vitepress/llm/limit.html
+# Off-peak credits per million tokens: input miss, input hit, output.
+DIALOG_RATES = {"ecnu-plus": (80, 8, 320), "ecnu-max": (300, 30, 1200)}
+BEIJING = timezone(timedelta(hours=8))
+# Local allowance for short synthetic prompts including protocol wrappers.
+SHORT_PROMPT_TOKENS = 64
+PLUS_CHAT_TIERS = ("low", "high", "xhigh")
 MAX_ERROR_TEXT = 1000
 MAX_SANITIZED_ITEMS = 30
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -1165,6 +1172,9 @@ def summarize_response(kind: str, response: HttpResult, *, secrets: Iterable[str
             "error_top_level_keys": sorted(payload.keys()) if isinstance(payload, dict) else [],
             "error_value_type": type(payload.get("error")).__name__ if isinstance(payload, dict) and "error" in payload else None,
         }
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, dict) and isinstance(detail.get("native_allowed"), list):
+            result["native_allowed"] = sanitize_value(detail["native_allowed"], secrets)
         if kind in {"vision", "vision_compat", "responses_vision_compat", "anthropic_vision_compat"}:
             result["vision_behavior"] = "reject"
         return result
@@ -1346,21 +1356,35 @@ def _effective_dialog_model(model: str | None) -> str:
     return "ecnu-plus"
 
 
-def _minimum_output_credit(model: str | None, payload: Mapping[str, Any] | None) -> float:
+def price_multiplier(spec: CaseSpec, at: datetime) -> int:
+    # The SDK cases use the base URL as their endpoint, including embeddings.
+    if spec.endpoint not in {
+        OPENAI_BASE, OPENAI_BASE + "/chat/completions", OPENAI_BASE + "/responses",
+        ANTHROPIC_MESSAGES_URL,
+    } or (spec.model or "").startswith("ecnu-embedding-"):
+        return 1
+    local = at.astimezone(BEIJING)
+    return 2 if local.weekday() < 5 and 8 <= local.hour < 22 else 1
+
+
+def _dialog_allowance(
+    model: str | None, payload: Mapping[str, Any] | None, *, input_tokens: int = 0
+) -> float:
+    """Reserve full output plus any planned uncached input at base rates."""
     if payload is None:
         return 0.0
     raw_limit = payload.get("max_output_tokens", payload.get("max_tokens"))
     if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)):
         return 0.0
     limit = max(float(raw_limit), 0.0)
-    output_rate = 1200.0 if _effective_dialog_model(model) == "ecnu-max" else 400.0
-    return limit * output_rate / 1_000_000
+    input_rate, _, output_rate = DIALOG_RATES[_effective_dialog_model(model)]
+    return (input_tokens * input_rate + limit * output_rate) / 1_000_000
 
 
 def estimate_consumed_credits(
-    spec: CaseSpec, status: int | None, shape: Mapping[str, Any]
+    spec: CaseSpec, status: int | None, shape: Mapping[str, Any], *, multiplier: int = 1
 ) -> tuple[float, str]:
-    """Estimate credits from fixed prices or base/off-peak numeric usage."""
+    """Estimate fixed charges or token costs at the request's starting rate."""
     if spec.method != "POST" or "MockTransport" in spec.protocol:
         return 0.0, "no billable ECNU POST"
     if spec.model in {"ecnu-embedding-vl", "ecnu-rerank-vl"}:
@@ -1380,23 +1404,21 @@ def estimate_consumed_credits(
 
     counters = shape.get("usage_counters")
     if not isinstance(counters, dict) or not counters:
-        return spec.estimated_credits, "planned conservative allowance; usage unavailable"
+        return spec.estimated_credits * multiplier, "planned conservative allowance; usage unavailable"
     input_tokens = _counter(counters, "prompt_tokens") or _counter(counters, "input_tokens")
     output_tokens = _counter(counters, "completion_tokens") or _counter(counters, "output_tokens")
     cached_subset = _counter(counters, "prompt_tokens_details", "cached_tokens") or _counter(counters, "input_tokens_details", "cached_tokens")
     separate_cache = _counter(counters, "cache_read_input_tokens")
     uncached = max(input_tokens - cached_subset, 0.0)
     model = _effective_dialog_model(spec.model)
-    miss_rate, hit_rate, output_rate = (
-        (300.0, 30.0, 1200.0)
-        if model == "ecnu-max"
-        else (100.0, 10.0, 400.0)
-    )
+    miss_rate, hit_rate, output_rate = DIALOG_RATES[model]
     credits = (
         uncached * miss_rate
         + (cached_subset + separate_cache) * hit_rate
         + output_tokens * output_rate
     ) / 1_000_000
+    if multiplier == 2:
+        return credits * multiplier, f"{model} peak token estimate (2x at request start)"
     return credits, f"{model} base/off-peak token estimate; peak multiplier not applied"
 
 
@@ -1416,6 +1438,9 @@ def case_response_matches(
         if spec.case_id == "tts_invalid_voice":
             keys = set(shape.get("error_top_level_keys", []))
             return {"error", "request_id", "details"} <= keys
+        if spec.case_id == "effort_invalid_ecnu_plus" and "native_allowed" in shape:
+            tiers = shape["native_allowed"]
+            return all(isinstance(tier, str) for tier in tiers) and set(tiers) == set(PLUS_CHAT_TIERS)
     if not response_matches(spec.response_kind, status, shape):
         return False
     if status != 200:
@@ -1457,13 +1482,18 @@ def case_response_matches(
         return bool(shape.get("result_count")) and all(
             shape.get("documents_present", [])
         )
-    if spec.case_id in {"effort_only_ecnu_max", "effort_only_ecnu_plus"}:
-        counters = shape.get("usage_counters") or {}
-        # ecnu-plus reports reasoning tokens top-level, ecnu-max under completion_tokens_details.
-        reasoning_tokens = _counter(counters, "reasoning_tokens") or _counter(
-            counters, "completion_tokens_details", "reasoning_tokens"
-        )
-        return not shape.get("reasoning_content_present") and not reasoning_tokens
+    counters = shape.get("usage_counters") or {}
+    # A single count may appear in more than one field.
+    thinking = bool(
+        shape.get("reasoning_content_present")
+        or _counter(counters, "reasoning_tokens")
+        or _counter(counters, "completion_tokens_details", "reasoning_tokens")
+        or _counter(counters, "output_tokens_details", "reasoning_tokens")
+    )
+    if spec.case_id.startswith(("effort_only_", "effort_disabled_")):
+        return not thinking
+    if spec.response_kind == "thinking" or spec.case_id in {"responses_max_effort_low", "anthropic_effort_low"}:
+        return thinking
     if spec.case_id == "decision_three_types":
         return shape.get("answer_types") == DECISION_EXPECTED_TYPES
     if spec.case_id == "tts_xiayu_pcm":
@@ -1476,9 +1506,7 @@ def case_response_matches(
     }:
         return shape.get("vision_behavior") in {"accept", "strip-image", "other"}
     if spec.case_id in {"responses_max_effort_none", "anthropic_effort_none"}:
-        return not bool(shape.get("reasoning_content_present"))
-    if spec.case_id in {"responses_max_effort_low", "anthropic_effort_low"}:
-        return bool(shape.get("reasoning_content_present"))
+        return not thinking
     return True
 
 
@@ -1957,7 +1985,7 @@ def _case(
     capture: str | None = None,
     classification: str = "observed",
 ) -> CaseSpec:
-    output_floor = _minimum_output_credit(model, payload)
+    output_floor = _dialog_allowance(model, payload)
     if method == "POST" and cost + 1e-9 < output_floor:
         raise ValueError(
             f"{case_id} reserves {cost:g} credits below its {output_floor:g} output-only floor"
@@ -2111,18 +2139,31 @@ def _chat_response_cases() -> list[CaseSpec]:
         )
     )
     enabled = {"thinking": {"type": "enabled"}}
-    effort_rows = [
-        ("effort_unsupported_ecnu_plus", "ecnu-plus", {**enabled, "reasoning_effort": "high"}, "generic", (400, 422), "ecnu-plus documents only low, medium and xhigh."),
-        ("effort_undocumented_ecnu_max", "ecnu-max", {**enabled, "reasoning_effort": "medium"}, "generic", (400, 422), "ecnu-max documents only low, high and max."),
-        ("effort_only_ecnu_max", "ecnu-max", {"reasoning_effort": "low"}, "chat", (200,), "Without thinking enabled, reasoning_effort is ignored."),
-        ("effort_only_ecnu_plus", "ecnu-plus", {"reasoning_effort": "low"}, "chat", (200,), "Without thinking enabled, reasoning_effort is ignored."),
-    ]
+    effort_rows = []
+    for tier in (*PLUS_CHAT_TIERS, "medium", "max", "invalid"):
+        supported = tier in PLUS_CHAT_TIERS
+        effort_rows.append((
+            f"effort_{tier}_ecnu_plus", "ecnu-plus", {**enabled, "reasoning_effort": tier},
+            "thinking" if supported else "chat", (200,) if supported else (400, 422),
+            f"ecnu-plus Chat Completions documents {', '.join(PLUS_CHAT_TIERS)}. Check any reported native tiers.",
+        ))
+    effort_rows.append((
+        "effort_undocumented_ecnu_max", "ecnu-max", {**enabled, "reasoning_effort": "medium"},
+        "chat", (400, 422), "ecnu-max Chat Completions documents low, high and max.",
+    ))
+    for model in ("ecnu-max", "ecnu-plus"):
+        for mode, extra in (("only", {}), ("disabled", {"thinking": {"type": "disabled"}})):
+            effort_rows.append((
+                f"effort_{mode}_{model.replace('-', '_')}", model, {**extra, "reasoning_effort": "low"},
+                "chat", (200,), "Without thinking enabled, reasoning_effort is ignored.",
+            ))
     for case_id, model, extra, kind, statuses, expectation in effort_rows:
-        payload = {**_chat_payload(model, 512), **extra}
+        payload = {**_chat_payload(model, 256), **extra}
         cases.append(
             _case(
                 case_id, ("core",), "OpenAI-compatible", endpoint, model, payload,
-                expectation, kind, statuses, cost=_minimum_output_credit(model, payload) + 0.01,
+                expectation, kind, statuses,
+                cost=_dialog_allowance(model, payload, input_tokens=SHORT_PROMPT_TOKENS),
             )
         )
     tool = {
@@ -2209,6 +2250,7 @@ def _chat_response_cases() -> list[CaseSpec]:
     responses_endpoint = OPENAI_BASE + "/responses"
     response_rows = [
         ("responses_plus_basic", "ecnu-plus", {"model": "ecnu-plus", "input": "只回复 ECNU_OK。", "max_output_tokens": 16}, "Basic Responses input produces output and usage.", 0.03),
+        ("responses_plus_effort_medium", "ecnu-plus", {"model": "ecnu-plus", "input": "只回复 ECNU_OK。", "reasoning": {"effort": "medium"}, "max_output_tokens": 256}, "Responses accepts medium. Acceptance cannot verify the effective tier.", 0.10),
         ("responses_max_effort_none", "ecnu-max", {"model": "ecnu-max", "input": "只回复 ECNU_OK。", "reasoning": {"effort": "none"}, "max_output_tokens": 16}, "reasoning.effort none disables thinking.", 0.07),
         ("responses_max_effort_low", "ecnu-max", {"model": "ecnu-max", "input": "只回复 ECNU_OK。", "reasoning": {"effort": "low"}, "max_output_tokens": 64}, "A valid non-none reasoning effort is accepted.", 0.13),
     ]
@@ -2459,6 +2501,7 @@ def _compatibility_cases() -> list[CaseSpec]:
         ("anthropic_max_1m_fallback_plain_max", "ecnu-max", {}, (200,), "Plain ecnu-max is the explicit control and fallback for suffix-specific failures."),
         ("anthropic_max_1m", "ecnu-max[1m]", {}, (200,), "The docs retired the [1m] suffix; unrecognized names are documented to map to ecnu-plus."),
         ("anthropic_effort_none", "ecnu-max", {"output_config": {"effort": "none"}}, (200,), "output_config.effort none disables thinking."),
+        ("anthropic_plus_effort_medium", "ecnu-plus", {"output_config": {"effort": "medium"}, "max_tokens": 256}, (200,), "Messages accepts medium. Acceptance cannot verify the effective tier."),
         ("anthropic_effort_low", "ecnu-max", {"output_config": {"effort": "low"}, "max_tokens": 256}, (200,), "A valid non-none effort is accepted; thinking needs room before text."),
         ("anthropic_invalid_effort", "ecnu-max", {"output_config": {"effort": "invalid"}}, (400, 422), "Unsupported effort values are rejected."),
         ("anthropic_missing_model", None, {}, (400, 422), "model is required."),
@@ -2484,7 +2527,7 @@ def _compatibility_cases() -> list[CaseSpec]:
                 statuses,
                 cost=max(
                     0.08 if _effective_dialog_model(model) == "ecnu-max" else 0.04,
-                    _minimum_output_credit(model, payload),
+                    _dialog_allowance(model, payload, input_tokens=SHORT_PROMPT_TOKENS),
                 ),
                 headers_kind="anthropic",
             )
@@ -2660,29 +2703,31 @@ def _local_401_has_control(context: RunContext, spec: CaseSpec) -> bool:
     return bool(context.state.get("valid_auth_observed"))
 
 
-def run_one(context: RunContext, spec: CaseSpec) -> dict[str, Any]:
+def run_one(context: RunContext, spec: CaseSpec, *, at: datetime | None = None) -> dict[str, Any]:
     if context.stop_reason:
         return skipped_record(spec, context.stop_reason)
     if spec.requires_valid_auth and context.auth_gate_reason:
         return skipped_record(spec, context.auth_gate_reason, "unverified")
-    if not context.budget.reserve(spec.estimated_credits):
-        return skipped_record(spec, f"credit budget stop: {spec.estimated_credits:g} more credits would exceed {context.budget.limit:g}")
+    multiplier = price_multiplier(spec, at or datetime.now(timezone.utc))
+    allowance = spec.estimated_credits * multiplier
+    if not context.budget.reserve(allowance):
+        return skipped_record(spec, f"credit budget stop: {allowance:g} more credits would exceed {context.budget.limit:g}")
 
     executed = (spec.custom_executor or raw_executor)(context, spec)
     if isinstance(executed, SkipExecution):
-        context.budget.release_unattempted(spec.estimated_credits)
+        context.budget.release_unattempted(allowance)
         return skipped_record(spec, executed.reason, executed.classification)
     response = executed.response
     shape = summarize_response(spec.response_kind, response, secrets=(context.api_key,))
     shape.update(sanitize_value(dict(executed.shape_updates), (context.api_key,)))
     if spec.model and isinstance(shape.get("model"), str):
         shape["response_model_matches_request"] = shape["model"] == spec.model
-    consumed, credit_basis = estimate_consumed_credits(spec, response.status, shape)
+    consumed, credit_basis = estimate_consumed_credits(spec, response.status, shape, multiplier=multiplier)
     if executed.attempts == 0:
-        context.budget.release_unattempted(spec.estimated_credits)
+        context.budget.release_unattempted(allowance)
         consumed, credit_basis = 0.0, "no request was sent"
     if executed.attempts > 1:
-        additional = spec.estimated_credits * (executed.attempts - 1)
+        additional = allowance * (executed.attempts - 1)
         consumed += additional
         credit_basis += "; unexpected extra attempts charged at planned allowance"
     shape["estimated_consumed_credits"] = round(consumed, 8)
@@ -2816,7 +2861,9 @@ def main(argv: list[str] | None = None) -> int:
                 "--case is not in the selected profile: " + ", ".join(sorted(unknown))
             )
         selected = [case for case in selected if case.case_id in requested]
-    budget = CreditBudget(args.max_credits, planned=sum(case.estimated_credits for case in selected))
+    start = datetime.now(timezone.utc)
+    planned = sum(case.estimated_credits * price_multiplier(case, start) for case in selected)
+    budget = CreditBudget(args.max_credits, planned=planned)
     with temporary_artifacts() as artifact_dir:
         context = RunContext(api_key, args.timeout, artifact_dir, budget)
         records = [run_one(context, case) for case in selected]
@@ -2845,7 +2892,7 @@ def main(argv: list[str] | None = None) -> int:
             "planned_credits": round(budget.planned, 4),
             "reserved_credits": round(budget.reserved, 4),
             "estimated_consumed_credits": round(context.estimated_consumed_credits, 8),
-            "estimation_policy": "fixed prices plus conservative small-dialog allowances; reserve before request",
+            "estimation_policy": "plan at run start, reserve at each request start using Beijing peak rates for dialog only",
             "budget_stop_triggered": budget.exhausted,
         },
         "cases": records,
