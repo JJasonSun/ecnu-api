@@ -999,6 +999,24 @@ class PreflightMatcherTest(unittest.TestCase):
         self.assertEqual(requests, [("POST", spec.endpoint, spec.payload_factory(context))])
         self.assertEqual(record["actual_response_shape"]["request_attempt_count"], 1)
 
+    def test_anthropic_sdk_skips_legacy_version_before_creating_transport(self) -> None:
+        spec = self.case("anthropic_sdk_plus")
+        with smoke_test.temporary_artifacts() as directory:
+            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(1.0))
+            with (
+                patch("httpx2.HTTPTransport") as transport,
+                patch("importlib.metadata.version", return_value="0.125.0") as version,
+            ):
+                record = smoke_test.run_one(context, spec)
+
+        version.assert_called_once_with("anthropic")
+        transport.assert_not_called()
+        self.assertEqual(record["result"], "skipped")
+        self.assertIn("anthropic>=1.0.0", record["notes"][0])
+        self.assertIn("httpx2", record["notes"][0])
+        self.assertIn("0.125.0", record["notes"][0])
+        self.assertEqual(context.budget.reserved, 0.0)
+
     def test_anthropic_model_labels_are_diagnostic(self) -> None:
         for case_id in (
             "anthropic_plus", "anthropic_max", "anthropic_max_1m",

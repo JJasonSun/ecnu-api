@@ -1716,16 +1716,17 @@ def openai_sdk_executor(resource: str, payload: Mapping[str, Any]) -> CustomExec
 
 def anthropic_sdk_executor(payload: Mapping[str, Any]) -> CustomExecutor:
     def execute(context: RunContext, spec: CaseSpec) -> Execution | SkipExecution:
+        version = package_version("anthropic")
+        requirement = "Anthropic SDK check requires anthropic>=1.0.0 and httpx2"
+        if version and version.startswith("0."):
+            return SkipExecution(f"{requirement} (found anthropic {version})")
         try:
+            import httpx2
             from anthropic import Anthropic
-            try:
-                import httpx2 as httpx  # anthropic>=2 rejects clients from the plain httpx package
-            except ImportError:
-                import httpx
         except ImportError:
-            return SkipExecution("optional anthropic/httpx dependency is not installed")
-        transport = RecordingHttpxTransport(httpx.HTTPTransport(), httpx)
-        client_http = httpx.Client(transport=transport, timeout=context.timeout)
+            return SkipExecution(requirement)
+        transport = RecordingHttpxTransport(httpx2.HTTPTransport(), httpx2)
+        client_http = httpx2.Client(transport=transport, timeout=context.timeout)
         try:
             client = Anthropic(api_key=context.api_key, base_url=ANTHROPIC_BASE, timeout=context.timeout, max_retries=0, http_client=client_http)
             response = _raw_sdk_response(
@@ -1735,7 +1736,7 @@ def anthropic_sdk_executor(payload: Mapping[str, Any]) -> CustomExecutor:
             response = _sdk_error(exc, transport)
         finally:
             client_http.close()
-        return Execution(response, f"anthropic {package_version('anthropic')} (max_retries=0)", transport.attempt_count, {"request_attempt_count": transport.attempt_count})
+        return Execution(response, f"anthropic {version} (max_retries=0)", transport.attempt_count, {"request_attempt_count": transport.attempt_count})
     return execute
 
 
