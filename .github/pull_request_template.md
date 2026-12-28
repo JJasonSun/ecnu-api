@@ -1,7 +1,7 @@
 ## Summary
 
 <!-- The smallest view that makes the change clear: a file-tree diff, call tree,
-or pseudocode. Use the terms in GLOSSARY.md. -->
+or pseudocode. See AGENTS.md for the scope of the skill. -->
 
 ## Evidence
 

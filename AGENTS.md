@@ -1,37 +1,38 @@
-# ecnu-api repository guide
+# Maintaining ecnu-api
 
-This Agent Skill repository's rules are for maintainers, not consuming projects.
+## What earns a place
 
-## What belongs in the skill
+Assume a capable agent with access to the official docs. As models improve,
+generic tutorials and prescribed workflows age poorly. Keep ECNU knowledge
+that changes a choice, prevents a concrete mistake or saves repeated discovery:
+capabilities, changing constraints, SDK behavior and tested integration experience.
+Explain when a choice helps and what it costs. Leave the design to the agent.
 
-The official ECNU docs are the contract. Keep only what they do not provide:
-task routing, production practice, small recipes, and current live deviations.
-Link to official values instead of copying them; the one exception is the dated
-model snapshot in `references/models.md`. Do not keep history: Git has it.
+## Where it belongs
 
-## Files
+- `SKILL.md` helps users discover capabilities and routes specific tasks.
+- `references/models.md` holds the dated snapshot and brief selection tradeoffs.
+  Describe useful interactions between capabilities. Leave project pipelines,
+  private examples and unsupported quality rankings out.
+- `references/examples.md` holds small ECNU adaptations with offline tests.
+- `references/engineering.md` explains operational consequences. Link to them
+  from `references/audit.md` where a check can change a migration decision.
+- `references/troubleshooting.md` connects symptoms to evidence and runner cases.
 
-- `SKILL.md`: entry point, connection example, single routing table.
-- `references/examples.md`: ECNU-specific recipes; each code block has an offline test.
-- `references/engineering.md`: concurrency, retries, timeouts, cost, errors.
-- `references/audit.md`: read-only checklist for existing integrations; each check cites evidence.
-- `references/models.md`: dated model snapshot and account pages.
-- `references/troubleshooting.md`: symptom table, live deviations, runner usage.
-- `scripts/smoke_test.py`: live runner; `scripts/validate_skill.py` and `tests/`: offline checks.
+## Evidence and upkeep
 
-## Rules
+Link official claims to their ECNU page. Distinguish the documented contract,
+dated observations and optional advice. Upstream features and one project's
+results alone cannot establish platform support. Keep changing values in one
+place unless working code needs them. History belongs in Git.
 
-- Every observed row names a runner case; add the case first, and change its
-  date only after rerunning it. Never invent limits or copy upstream defaults.
-- A sentence about what the docs say links the page it comes from. After an
-  ECNU release, reread every linked page (not just the release notes) and check
-  those sentences and the runner's expectation strings; then run `--profile all`,
-  update the snapshot, delete rows whose case passes, and redate the rest.
-- Update installed copies via `npx skills update -g ecnu-api`, not by copying.
+Recheck the affected pages, examples and case expectations when ECNU changes.
+Use offline tests for calculation or serialization changes, targeted cases for
+changed service behavior, and broader regression for shared transport changes.
+Date an observation only after its named case reproduces it. Remove resolved
+claims. A skipped or inconclusive check cannot confirm a change.
 
 ## Validation
-
-Manage Python with `uv`; do not assume `python3` is on PATH (e.g. on Windows).
 
 ```bash
 uv run --no-project python scripts/validate_skill.py
@@ -41,10 +42,9 @@ uvx --from skills-ref agentskills validate "$PWD"
 git diff --check
 ```
 
-Report unavailable checks as not run. Live checks read only `ECNU_API_KEY`, run
-serially and never retry an ambiguous POST. Maintainer live tests of this
-repository are pre-authorized with no credit ceiling; pass a large explicit
-`--max-credits` (the runner requires a finite value). This does not change the
-skill's 50-credit default for consuming apps. Keep sanitized reports under the
-ignored `.live-artifacts/`; never commit keys, private inputs, reasoning,
-generated media, one-time URLs or raw responses.
+Report what was tested and what remains uncertain. Live checks use synthetic
+inputs, `ECNU_API_KEY` and serial calls. Maintainer tests here are pre-authorized
+without a credit ceiling. Pass a finite `--max-credits`. The consumer default
+remains 50. Never replay an ambiguous POST. Save reports in ignored `.live-artifacts/`.
+Exclude keys, private inputs, reasoning, raw responses, media and temporary URLs.
+Update released installations through their package manager.

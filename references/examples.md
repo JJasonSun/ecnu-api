@@ -1,38 +1,58 @@
 # Integration recipes
 
-Read only the section matching the current task. These are small integration
-patterns, not a replacement SDK or a complete application. For ordinary chat,
-use the example in [SKILL.md](../SKILL.md); for other endpoints, go straight to
-the official page linked from [SKILL.md](../SKILL.md#route-the-task).
+Use the relevant fragment in the existing stack. Examples that call a client
+make real requests. Follow the [execution boundary](../SKILL.md#connection-and-execution).
+The SDK snippets below use HTTPX2. For other versions keep the project's
+transport and verify the actual serialized request and redirect policy.
 
-The executable examples below make real requests when run. Use the project's
-existing environment and dependencies; do not install or run them for a
-code-only request. Live execution follows the authorization and budget boundary
-in the skill. Each executable recipe has an offline test in `tests/`; live
-observations are listed in [troubleshooting](troubleshooting.md).
-An example edit alone does not refresh that evidence.
+## OpenAI SDK
+
+For [Chat Completions](https://developer.ecnu.edu.cn/vitepress/llm/api/completions.html)
+with OpenAI Python 3.x. Leave thinking and effort unset for ordinary chat on
+the primary model. A client that injects effort needs [special care](#thinking-and-tool-history).
+
+```python
+import os
+from openai import DefaultHttpx2Client, OpenAI
+
+with OpenAI(
+    api_key=os.environ["ECNU_API_KEY"],
+    base_url="https://chat.ecnu.edu.cn/open/api/v1",
+    timeout=60.0,
+    max_retries=0,
+    http_client=DefaultHttpx2Client(follow_redirects=False),
+) as client:
+    response = client.chat.completions.create(
+        model="ecnu-plus",
+        messages=[{"role": "user", "content": "Reply with a short greeting."}],
+        max_tokens=128,
+    )
+if not response.choices or response.choices[0].finish_reason != "stop":
+    raise RuntimeError("Incomplete response")
+text = response.choices[0].message.content
+if not text or not text.strip():
+    raise RuntimeError("Empty response")
+print(text)
+```
 
 ## LangChain embeddings
 
-For `ecnu-embedding-small`, the [ECNU embedding contract](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html)
-accepts strings, not OpenAI token-ID arrays. Disable LangChain's token conversion.
-The current parameter table limits `dimensions` to `ecnu-embedding-vl`, although
-the page's older LangChain example still sets it for the small model. This recipe
-follows the parameter table: omit `dimensions` and validate the small model's
-1024-value output. Reject an empty list before making a call. Multimodal inputs
-use the [VL recipe](#multimodal-retrieval), not this text-only adapter.
-
-Standalone example; requires `langchain-openai`:
+[ECNU](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html) expects
+strings. Disable LangChain's token-ID conversion. Its example sets `dimensions`
+on the small model, but the parameter table reserves it for VL. Omit the field
+and verify the returned vectors. This example uses `langchain-openai` with OpenAI 3.x.
 
 ```python
 import os
 from langchain_openai import OpenAIEmbeddings
+from openai import DefaultHttpx2Client
 
 embeddings = OpenAIEmbeddings(
     api_key=os.environ["ECNU_API_KEY"],
     base_url="https://chat.ecnu.edu.cn/open/api/v1",
     model="ecnu-embedding-small",
     check_embedding_ctx_length=False,
+    http_client=DefaultHttpx2Client(follow_redirects=False),
     timeout=60.0,
     max_retries=0,
 )
@@ -51,18 +71,14 @@ When using direct HTTP, align vectors with inputs by their returned `index`.
 
 ## Multimodal retrieval
 
-Use the current [embedding](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html)
-and [rerank](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html) contracts.
-Both VL models accept strings or objects with `text`, `image`, or both. An
-`image` is a complete PNG/JPEG base64 data URL, not a remote URL or Chat
-Completions `image_url` content block. Validate image type, size and pixel
-count (at most 16 million) before sending. The page caps each image at 5 MiB
-without saying whether before or after base64 encoding, so keep the encoded
-data URL under 5 MiB to satisfy both readings.
-Each object holds one image; video and multi-image objects are unsupported.
+Both VL endpoints accept text, one image per object, or both. Supply a PNG/JPEG
+base64 data URL in `image`. A temporary image URL or Chat `image_url` block
+won't fit. Check pixels and bytes before sending. Keeping the encoded data
+URL within the published size cap covers both interpretations of that limit.
 
-Request-building fragment for an existing HTTP client; `image_data_url` has
-already passed those checks. These dictionaries do not send requests:
+Build these payloads for [embedding](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html)
+and [rerank](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html)
+with an already validated `image_data_url`.
 
 ```python
 item = {"text": "A red flower beside a green leaf", "image": image_data_url}
@@ -81,53 +97,28 @@ rerank_payload = {
 }
 ```
 
-Send `embedding_payload` as JSON to `POST /embeddings`, or `rerank_payload`
-as JSON to `POST /rerank`, using the OpenAI-compatible base and Bearer auth.
-Keep requests serial when checking both. For `ecnu-embedding-vl`, cap batches at 32
-items; supported dimensions are 1024/2048/4096, with 4096 as the default.
-Check the returned count, unique `index` values and finite vector lengths
-against the inputs and requested dimension. `encoding_format=base64` instead
-returns little-endian float32 bytes encoded as a string; `usage` may be null.
+Send JSON to `/embeddings` and `/rerank` under the OpenAI base. The VL embedding
+batch cap does not establish a rerank or small-model batch limit. Enforce
+endpoint text limits even when the model context is larger. Check vector count,
+dimension and indexes. Base64 vectors encode little-endian float32 values.
 
-For rerank, map `results[].index` back to the original candidates and validate
-finite scores in [0, 1]. `return_documents=True` can echo entire image data
-URLs, so omit that output from logs. The embedding batch limit is not a
-documented rerank limit. Both endpoint pages retain an 8192-character text
-limit; the model page's 32K context is not permission to exceed it.
-
-Choose the model explicitly. Keep an existing text index on
-`ecnu-embedding-small` until a deliberate migration: even a 1024-dimensional
-VL vector belongs to a different space. A VL reranker only changes ordering
-of candidates; it does not require a new vector index or replace image-text
-consistency/education review.
+Map `results[].index` back to the candidates. Scores are model-specific.
+Returning documents can echo entire images. A 1024-dimensional VL vector
+cannot query a small-model index. Changing embedding models requires
+re-embedding. [Reranking alone](models.md#combining-capabilities) does not.
 
 ## Image generation and editing
 
-The [model page](https://developer.ecnu.edu.cn/vitepress/llm/model.html) lists
-`ecnu-image` as qwen-image-2.1. Use the stable
-alias and choose the endpoint according to the task:
+[Generation](https://developer.ecnu.edu.cn/vitepress/llm/api/imagegenerate.html)
+uses JSON at `/images/generations` and [expands prompts](https://developer.ecnu.edu.cn/vitepress/llm/model.html).
+Keep the original intent alongside `revised_prompt` for review.
+[Editing](https://developer.ecnu.edu.cn/vitepress/llm/api/imageedit.html) uses
+multipart with one image. Instructions pass through after safety review.
+Only `n=1` works and `size` is ignored. Check dimensions and inspect areas
+that should stay unchanged. URLs expire after 24 hours. A rejection may return
+`err_message` and a masked prompt instead of image bytes.
 
-- [Generation](https://developer.ecnu.edu.cn/vitepress/llm/api/imagegenerate.html)
-  uses JSON at `POST /images/generations`. Prompts are automatically expanded;
-  retain the original prompt separately from a returned `revised_prompt`.
-  Check this endpoint's allowed `size` values; do not assume arbitrary sizes or
-  a batch `n` parameter from OpenAI compatibility.
-- [Editing](https://developer.ecnu.edu.cn/vitepress/llm/api/imageedit.html)
-  uses multipart at `POST /images/edits`, with one `image` file and a `prompt`
-  of at most 1024 characters. Instructions pass through unchanged after safety
-  review. Only `n=1` is supported; `size` is ignored and not forwarded.
-
-Both support `url` and `b64_json` results. URLs expire after 24 hours; transfer
-them promptly when using URL output. Both add an AI watermark. A successful
-HTTP status or non-empty `data` alone is insufficient: a rejected request can
-have `err_message` and only a masked `revised_prompt`, without an image.
-Do not infer mask, multiple references, transparency, fixed edit dimensions,
-or guaranteed character consistency from the editing capability. The editing
-page does not specify upload size/format limits; do not copy the VL limits.
-
-For direct HTTP editing, `image_path` names a local image approved for upload
-and `prompt` is the editing instruction. This example uses `requests` to send
-one POST without following redirects or retrying.
+For an approved `image_path` and `prompt`, request the bytes directly:
 
 ```python
 import base64
@@ -161,23 +152,18 @@ if not edited_bytes:
     raise RuntimeError("Image edit returned empty image bytes")
 ```
 
-Decode with the application's image loader before accepting or saving these
-bytes, then save to a new asset path and inspect the result before replacing
-the source. The fragment leaves the input file untouched. Actual edit quality,
-character retention and output dimensions still require live verification.
+Decode the bytes with the application's image loader and inspect the result
+before replacing any original.
 
 ## Structured decision
 
-Use the [decision contract](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html)
-for classification, yes/no judgment or ordered scoring with `ecnu-decision`.
-It is not OpenAI-compatible: send JSON to `POST /systemone` on the OpenAI base,
-not through an SDK chat method. The token must have the model assigned; a `401`
-can indicate a missing assignment or an invalid key.
-
-A request carries `model`, a non-null `state` (string or JSON object), and
-1–64 `questions` keyed by caller IDs. Each question has `type` and its own
-`instructions`; top-level `instructions` is dropped with a gateway warning, and
-unknown top-level fields return `422`. Question types:
+[Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html)
+uses `POST /systemone` under the OpenAI base. Check model assignment on 401.
+One request has one `state` and optional images. Up to 64 questions can ask
+about that same material (e.g. topic and urgency). For independent records
+with separate states, N records take N requests. Never divide the record count
+by 64. Give each ID its own `instructions`. A top-level instruction can be
+dropped. Use `noul` for yes/no.
 
 ```json
 {
@@ -193,29 +179,14 @@ unknown top-level fields return `422`. Question types:
 }
 ```
 
-- `choice`: `criteria` maps label IDs to descriptions; the answer has `choice`.
-- `noul` (not `bool`): optional `criteria` has exactly `true` and `false`
-  keys; the answer's `noul` equals `probabilities.yes`.
-- `score`: `criteria` is a 2–10 item array, index 0 lowest; `score` is a
-  probability-weighted 0-based average and `legend` maps indexes to labels.
+`noul` reports the probability of yes. A score is a probability-weighted
+zero-based index. Confidence is the maximum class probability. Validate
+thresholds against labelled data before acting on them. Check `gateway.requested_model`
+when the response shows a backend label.
 
-Every answer has `probabilities` summing to 1 and `confidence`, the maximum
-class probability. That is model certainty, not accuracy: calibrate any
-threshold on labelled data before automating a decision about people.
-`allow_none` and inference tuning such as `think_mode` return `400`.
-Each question's context is limited to 16,384 tokens; overflow returns `400`
-without truncation, so trim `state` locally. Optional `images` are complete
-PNG/JPEG/WebP base64 data URLs that every question sees.
-
-The response `model` is a backend label; use `gateway.requested_model`.
-Errors are either a gateway `detail` array or a backend `error` object; handle
-both. The endpoint is documented as free for a limited time and side-effect
-free, so one manual resend after a timeout does not risk a duplicate action;
-do not add parallel retries, which hit concurrency `429`. Recheck the quota
-page before assuming it is still free.
-
-Prepare `state` and `questions` as above. This example uses `requests` to send
-one POST without following redirects or retrying.
+Send the prepared `state` and `questions` above. Handle gateway `detail` and
+backend `error` separately. Only rely on [temporary free pricing](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
+while it applies.
 
 ```python
 import os
@@ -258,31 +229,25 @@ for question_id, answer in answers.items():
 
 ## Thinking and tool history
 
-Check the outgoing protocol before validating effort:
+[Chat](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html) uses `thinking.type`
+and [model-specific](models.md#current-model-snapshot) `reasoning_effort`.
+Pass extensions via OpenAI's `extra_body`. To keep thinking off, omit effort
+and explicitly disable thinking if the client injects defaults. Effort alone
+[can trigger reasoning](troubleshooting.md#start-from-the-symptom). The
+[alias](https://developer.ecnu.edu.cn/vitepress/llm/model.html) `ecnu-reasoner`
+enables thinking on Max.
 
-- [Chat Completions](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html)
-  uses `thinking.type` and `reasoning_effort`. Enable thinking explicitly
-  and use the model's [native tiers](models.md#current-model-snapshot).
-  With the OpenAI SDK, pass ECNU extensions through `extra_body`.
-  To keep thinking off, omit effort and set `thinking.type` to `disabled`
-  if a client might inject defaults. Sending effort alone can
-  [trigger reasoning](troubleshooting.md#start-from-the-symptom).
-  For Chat Completions clients that cannot send `thinking`, the
-  [alias](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
-  `ecnu-reasoner` enables thinking on `ecnu-max`.
-- [Responses](https://developer.ecnu.edu.cn/vitepress/llm/api/responses.html)
-  uses `reasoning.effort` and [Anthropic Messages](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
-  uses `output_config.effort`. Both map client tiers per model. Keep a
-  documented client value such as `medium` when migrating a compatible
-  client. Use the chosen protocol's model names and mappings. Recheck
-  the tier if switching to Chat Completions.
-
-HTTP success shows acceptance. It cannot establish which tier ran.
+[Responses](https://developer.ecnu.edu.cn/vitepress/llm/api/responses.html)
+maps `reasoning.effort` and [Messages](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
+maps `output_config.effort`. Both explicitly document `medium` as a valid
+input mapping to `high` on Plus when thinking is enabled. Leave it in place
+when that is the intent. Use `none` to disable thinking on these protocols.
+Acceptance alone cannot establish the effective tier.
 
 For a tool exchange, append the complete actual assistant message before the
 matching tool results. ECNU documents preserving `reasoning_content` for
 thinking-mode tool calls through subsequent user turns. Keep it only in process
-memory. Returned fields [vary](engineering.md#responses-you-should-not-over-trust):
+memory. Returned fields [vary](engineering.md#responses-and-usage):
 preserve what exists, do not fabricate a missing field, and do not infer thinking
 was disabled from its absence.
 
@@ -321,32 +286,35 @@ proof that a framework adapter works.
 
 ## Anthropic SDK
 
-Use the [Anthropic-compatible contract](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html),
-not the OpenAI root. Standalone example; requires `anthropic`:
+Use the [Messages base](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
+with Anthropic Python 2.x.
 
 ```python
 import os
+import httpx2
 from anthropic import Anthropic
 
-client = Anthropic(
+with Anthropic(
     api_key=os.environ["ECNU_API_KEY"],
     base_url="https://chat.ecnu.edu.cn/open/api/anthropic",
     timeout=60.0,
     max_retries=0,
-)
-message = client.messages.create(
-    model="ecnu-plus",
-    max_tokens=128,
-    messages=[{"role": "user", "content": "Reply with a short greeting."}],
-)
+    http_client=httpx2.Client(follow_redirects=False),
+) as client:
+    message = client.messages.create(
+        model="ecnu-plus",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "Reply with a short greeting."}],
+    )
 text = "".join(block.text for block in message.content if block.type == "text")
-if message.stop_reason != "end_turn" or not text:
-    raise RuntimeError("No complete text response; inspect the result before retrying")
+if message.stop_reason != "end_turn" or not text.strip():
+    raise RuntimeError("Incomplete or empty response")
 print(text)
 ```
 
 Use plain model names. The [Anthropic guide](https://developer.ecnu.edu.cn/vitepress/llm/api/anthropic.html)
 retired the `[1m]` suffix. A client that compacts context early may need
 its own [window setting](https://developer.ecnu.edu.cn/vitepress/llm/agent/claude-code.html).
-The SDK's `api_key` sends `x-api-key`. The guide's `ANTHROPIC_AUTH_TOKEN`
-uses `Authorization: Bearer`. Test the path your client actually uses.
+With Anthropic 2.25.0 the example sends `Authorization: Bearer` in an
+offline transport check. The guide uses `ANTHROPIC_AUTH_TOKEN`. Check the
+actual header scheme on other versions without logging the credential.

@@ -1,67 +1,62 @@
-# Models and account pointers
+# Choosing ECNU capabilities
 
-Keep the user's working model unless they need selection help. For a new
-ordinary text task, `ecnu-plus` is the local starting default; consider
-`ecnu-max` for more demanding tasks. This is a practical starting point, not
-a measured quality or latency ranking.
-
-## Account pages
-
-| Question | Official page |
-|---|---|
-| Prices, peak hours, cache discount, 7-day quota, concurrency caps | [Quota and pricing](https://developer.ecnu.edu.cn/vitepress/llm/limit.html) |
-| Creating keys, rotating them, checking running requests | [My token](https://developer.ecnu.edu.cn/vitepress/llm/authorization.html), [key and request controls](https://developer.ecnu.edu.cn/vitepress/llm/release.html) |
-| Residency, cloud fallback, use of submitted data | [Data security](https://developer.ecnu.edu.cn/vitepress/llm/security.html), [developer agreement](https://developer.ecnu.edu.cn/vitepress/llm/tos.html) |
-| What changed and when | [Release notes](https://developer.ecnu.edu.cn/vitepress/llm/release.html) |
-| Reported incidents | [Service status](https://chat.ecnu.edu.cn/status) (requires ECNU single sign-on) |
+Keep a working integration unless a requirement justifies a change.
+Check the [model table](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
+and the specific [endpoint](../SKILL.md#route-the-task) before relying on
+a changing value. Upstream model cards do not establish ECNU API support.
 
 ## Current model snapshot
 
-Checked against the [ECNU model table](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
-on 2026-12-29. Recheck before relying on a value. Effort here refers to
+Checked 2026-12-29. Effort here refers to
 [Chat Completions](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html).
+Both primary models support text, image input, tools and structured output.
 
-| Model | Backend | Use for |
+| Model | Backend | Selection notes |
 |---|---|---|
-| `ecnu-plus` | Qwen4-35B-A3B | General text, tools, image input, JSON. 512K context, up to 256K output. Effort `low` / `high` / `xhigh` |
-| `ecnu-max` | DeepSeek-V4.1-Flash-1214 | Harder text, code and image tasks. 512K context, up to 256K output. Effort `low` / `high` / `max` |
-| `ecnu-embedding-small` | bge-m3 | Text-only, 1024-dimensional indexes |
-| `ecnu-embedding-vl` | Qwen3-VL-Embedding-8B | Text, one image per item, or both; 4096 dimensions by default, 1024/2048 optional |
-| `ecnu-rerank` | bge-reranker-v2-m3 | Text query and text candidates |
-| `ecnu-rerank-vl` | Qwen3-VL-Reranker-8B | Text/image query and candidates |
-| `ecnu-decision` | d3-flash | Classification, yes/no or ordered scoring over supplied material ([recipe](examples.md#structured-decision)) |
-| `ecnu-image` | qwen-image-2.1 | Generate from text or edit one image ([recipe](examples.md#image-generation-and-editing)) |
-| `ecnu-tts` | Fun-CosyVoice3-0.5B | Speech from up to 4096 characters, 16 voices |
+| `ecnu-plus` | Qwen4-35B-A3B | General chat, lower token price. Effort `low` / `high` / `xhigh` |
+| `ecnu-max` | DeepSeek-V4.1-Flash-1214 | Alternative for harder tasks. Effort `low` / `high` / `max` |
+| `ecnu-decision` | d3-flash | Fixed labels, yes/no or ordered scores with probabilities |
+| `ecnu-embedding-small` | bge-m3 | Text, 1024 dimensions |
+| `ecnu-embedding-vl` | Qwen3-VL-Embedding-8B | Text, image or both. 4096 by default, 1024/2048 optional |
+| `ecnu-rerank` / `ecnu-rerank-vl` | bge-reranker-v2-m3 / Qwen3-VL-Reranker-8B | Text / multimodal query and candidates |
+| `ecnu-image` | qwen-image-2.1 | Generate or edit a single image |
+| `ecnu-tts` | Fun-CosyVoice3-0.5B | Speech from text, selectable voices and speed |
 
-With both thinking and effort omitted, thinking defaults to off on the two
-primary models. Check [compatibility aliases](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
-before migrating a Chat Completions client. For Responses and Anthropic
-Messages, follow the [protocol-specific guidance](examples.md#thinking-and-tool-history).
-Use the primary names in new code.
+## Combining capabilities
 
-Equal vector dimensions do not imply compatible embedding spaces: changing
-embedding models requires re-embedding the indexed items and querying with that
-same model and dimension. A reranker can change without replacing stored
-vectors; its scores are not comparable across models.
+Optional tradeoffs. An extra call needs a benefit for this task.
 
-## ECNU-specific boundaries
+- **Second opinion.** Both chat models accept images. For example, use Plus
+  for routine checks and pay for Max only on disputed pages. Disagreement
+  highlights what to check. It doesn't tell you which model is right.
+- **Different workloads.** One model can cover routine and demanding steps
+  with different [effort settings](examples.md#thinking-and-tool-history).
+  More thinking can consume the output budget before the final answer.
+- **Labels and explanations.** [Decision](examples.md#structured-decision)
+  gives labels and probabilities. Budget one `state` per independent record
+  and add Chat for only the cases needing a written explanation.
+  If every answer needs prose, a single structured chat call may be simpler.
+- **Existing text index.** If the right page already makes the shortlist,
+  [VL reranking](examples.md#multimodal-retrieval) can read its image
+  directly for a [per-call fee](https://developer.ecnu.edu.cn/vitepress/llm/limit.html).
+  No image embeddings or new index are needed. For missing pages consider
+  a separate VL index, even at the same dimension.
+- **Illustrated narration.** Chat can supply descriptions and narration.
+  [Editing](examples.md#image-generation-and-editing) keeps the instruction
+  literal. [TTS](https://developer.ecnu.edu.cn/vitepress/llm/api/audio.html)
+  returns audio without documented word timings. Measure the clip for sync
+  and reuse unchanged assets to avoid [per-call costs](engineering.md#cost).
 
-The response's `model` may echo a request name or show a backend label.
-Use the [model list endpoint](https://developer.ecnu.edu.cn/vitepress/llm/api/models.html)
-for discovery. Check capabilities in the model table and verify access with
-the actual endpoint.
+## What to recheck
 
-Upstream model cards explain model design but do not establish ECNU's request
-fields, thinking defaults, context units, output limits, performance, or
-deployment path. Do not copy upstream serving flags into requests.
-
-For thinking controls, follow the [current recipe](examples.md#thinking-and-tool-history);
-for concurrency, peak pricing and caching, see [engineering](engineering.md).
-
-For a cost calculation, fetch current prices and state the input/output, cache
-and peak-hour assumptions. Estimated usage is not verified account debit. A
-code-only task does not require a cost calculation.
-
-If the official pages are unreachable, do not present this snapshot as freshly
-verified. Continue independent implementation work and name the value that
-could not be rechecked.
+- A stable alias can change backend. For comparisons or resumed runs, check
+  the dated model mapping for both generator and judge. A response label or
+  [model list](https://developer.ecnu.edu.cn/vitepress/llm/api/models.html)
+  alone cannot prove the effective backend, access or behavior.
+- [Chat](https://developer.ecnu.edu.cn/vitepress/llm/api/completions.html)
+  documents text and images. Native MP4 input is unverified. Selected frames
+  can check static details, leaving motion and audio unchecked.
+- [Prices, peak hours, concurrency and quotas](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
+  · [Tokens](https://developer.ecnu.edu.cn/vitepress/llm/authorization.html)
+  · [Changes](https://developer.ecnu.edu.cn/vitepress/llm/release.html)
+  · [Service status](https://chat.ecnu.edu.cn/status) (campus sign-in)

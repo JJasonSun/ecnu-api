@@ -539,6 +539,54 @@ class PreflightMatcherTest(unittest.TestCase):
     def case(case_id: str):  # type: ignore[no-untyped-def]
         return next(case for case in smoke_test.build_cases() if case.case_id == case_id)
 
+    def run_response(self, case_id, response):
+        spec = replace(self.case(case_id), custom_executor=lambda *_: smoke_test.Execution(response, "synthetic"))
+        with smoke_test.temporary_artifacts() as directory:
+            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(10.0))
+            return smoke_test.run_one(context, spec), context.stop_reason
+
+    def test_stream_requires_text_clean_finish_and_done(self) -> None:
+        delta = b'data: {"choices":[{"delta":{"content":"private text"}}]}\n\n'
+        finish = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        done = b'data: [DONE]\n\n'
+        for body, expected in (
+            (delta + finish + done, "pass"),
+            (finish + done, "mismatch"),
+            (delta.replace(b"private text", b" ") + finish + done, "mismatch"),
+            (delta + finish.replace(b"stop", b"length") + done, "mismatch"),
+            (delta + b'data: {"error":{"message":"private error"}}\n\n' + finish + done, "mismatch"),
+            (delta + b'event: error\ndata: {}\n\n' + done, "mismatch"),
+            (delta + b'data: {"type":"error"}\n\n' + done, "mismatch"),
+            (delta + b'data: broken\n\n' + finish + done, "inconclusive"),
+            (delta + done, "inconclusive"),
+            (delta + finish, "inconclusive"),
+            (delta, "inconclusive"),
+        ):
+            with self.subTest(body=body):
+                response = smoke_test.HttpResult(200, {"content-type": "text/event-stream"}, body)
+                record, stop = self.run_response("chat_stream_ecnu_plus", response)
+                self.assertEqual(record["result"], expected)
+                self.assertEqual(bool(stop), expected == "inconclusive")
+                self.assertNotIn("private", json.dumps(record))
+                self.assertEqual(smoke_test.response_matches("stream", 200, record["actual_response_shape"]),
+                                 expected == "pass")
+
+    def test_incomplete_usage_reserves_at_least_known_cost(self) -> None:
+        spec = self.case("chat_basic_ecnu_plus")
+        for usage in ({"reasoning_tokens": 3}, {"prompt_tokens": 1}, {"output_tokens": 1},
+                      {"prompt_tokens": 1, "completion_tokens": 0, "reasoning_tokens": 3}):
+            credits, basis = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": usage}, multiplier=2)
+            self.assertEqual(credits, spec.estimated_credits * 2)
+            self.assertGreater(credits, 0)
+            self.assertIn("incomplete", basis)
+        repeated = {"reasoning_tokens": 1000, "completion_tokens_details": {"reasoning_tokens": 1000}}
+        credits, _ = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": repeated})
+        self.assertAlmostEqual(credits, 0.32)
+        zero = {"prompt_tokens": 0, "completion_tokens": 0}
+        credits, basis = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": zero})
+        self.assertEqual(credits, 0)
+        self.assertNotIn("incomplete", basis)
+
     def test_models_valid_rejects_empty_ids(self) -> None:
         spec = self.case("models_valid")
         self.assertFalse(
@@ -886,7 +934,10 @@ class PreflightMatcherTest(unittest.TestCase):
             self.assertEqual(spec.expected_statuses, (200,))
             self.assertIn(", ".join(smoke_test.PLUS_CHAT_TIERS), spec.documented_expectation)
             shape = {"choice_count": 1, "content_present": True, "usage_keys": ["completion_tokens"]}
-            self.assertFalse(smoke_test.case_response_matches(spec, 200, shape))
+            self.assertIsNone(smoke_test.case_response_matches(spec, 200, shape))
+            self.assertFalse(smoke_test.case_response_matches(spec, 200, {
+                **shape, "usage_counters": {"reasoning_tokens": 0},
+            }))
             self.assertTrue(smoke_test.case_response_matches(spec, 200, {
                 **shape, "usage_counters": {"reasoning_tokens": 3},
             }))
@@ -905,12 +956,13 @@ class PreflightMatcherTest(unittest.TestCase):
             self.assertEqual(disabled, {**only, "thinking": {"type": "disabled"}})
 
     def test_invalid_effort_checks_native_tiers_when_reported(self) -> None:
-        spec = self.case("effort_invalid_ecnu_plus")
         for middle, expected in (("medium", False), ("high", True)):
             payload = {"detail": {"native_allowed": ["low", middle, "xhigh"]}}
             response = smoke_test.HttpResult(422, {}, json.dumps(payload).encode())
-            shape = smoke_test.summarize_response(spec.response_kind, response)
-            self.assertEqual(smoke_test.case_response_matches(spec, 422, shape), expected)
+            for tier in ("invalid", "medium", "max"):
+                spec = self.case(f"effort_{tier}_ecnu_plus")
+                shape = smoke_test.summarize_response(spec.response_kind, response)
+                self.assertEqual(smoke_test.case_response_matches(spec, 422, shape), expected)
 
     def test_effort_only_cases_treat_reasoning_tokens_as_thinking(self) -> None:
         def shape(usage):  # type: ignore[no-untyped-def]
@@ -927,7 +979,20 @@ class PreflightMatcherTest(unittest.TestCase):
             with self.subTest(case_id=case_id):
                 spec = self.case(case_id)
                 self.assertFalse(smoke_test.case_response_matches(spec, 200, shape(usage)))
-                self.assertTrue(smoke_test.case_response_matches(spec, 200, shape({"completion_tokens": 2})))
+                self.assertIsNone(smoke_test.case_response_matches(spec, 200, shape({"completion_tokens": 2})))
+                self.assertTrue(smoke_test.case_response_matches(spec, 200, shape({"reasoning_tokens": 0})))
+
+    def test_effort_report_separates_missing_evidence_and_explicit_zero(self) -> None:
+        for tokens, result in ((None, "inconclusive"), (0, "pass"), (3, "mismatch")):
+            usage = {"completion_tokens": 6, "prompt_tokens": 2}
+            if tokens is not None:
+                usage["reasoning_tokens"] = tokens
+            body = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": usage}
+            response = smoke_test.HttpResult(200, {"content-type": "application/json"}, json.dumps(body).encode())
+            record, stop = self.run_response("effort_only_ecnu_plus", response)
+            self.assertEqual(record["result"], result)
+            self.assertIsNone(stop)
+            self.assertIs(record["actual_response_shape"]["thinking_observed"], None if tokens is None else tokens > 0)
 
     def test_image_edit_and_generation_charge_only_success_or_ambiguous_attempt(self) -> None:
         for endpoint in ("/images/generations", "/images/edits"):
@@ -1052,11 +1117,14 @@ class PreflightMatcherTest(unittest.TestCase):
             "output_text_present": True,
             "usage_keys": ["input_tokens"],
         }
-        self.assertTrue(smoke_test.case_response_matches(none, 200, base))
+        self.assertIsNone(smoke_test.case_response_matches(none, 200, base))
+        self.assertTrue(smoke_test.case_response_matches(none, 200, {**base, "usage_counters": {"reasoning_tokens": 0}}))
         counters = {"output_tokens_details": {"reasoning_tokens": 3}}
         self.assertFalse(smoke_test.case_response_matches(none, 200, {**base, "usage_counters": counters}))
         self.assertTrue(smoke_test.case_response_matches(low, 200, {**base, "usage_counters": counters}))
-        self.assertFalse(smoke_test.case_response_matches(low, 200, base))
+        self.assertTrue(smoke_test.case_response_matches(low, 200, base))
+        self.assertIsNone(smoke_test.thinking_observed(base))
+        self.assertTrue(smoke_test.thinking_observed({**base, "usage_counters": counters}))
         self.assertTrue(
             smoke_test.case_response_matches(
                 low, 200, {**base, "reasoning_content_present": True}
@@ -1073,7 +1141,11 @@ class PreflightMatcherTest(unittest.TestCase):
             body = {"content": [{"type": "text", "text": "ok"}], "usage": {"reasoning_tokens": tokens}}
             shape = smoke_test.summarize_response("anthropic", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
             self.assertEqual(smoke_test.case_response_matches(none, 200, shape), tokens == 0)
-            self.assertEqual(smoke_test.case_response_matches(low, 200, shape), tokens > 0)
+            self.assertTrue(smoke_test.case_response_matches(low, 200, shape))
+            self.assertIs(smoke_test.thinking_observed(shape), tokens > 0)
+            record, _ = self.run_response(low.case_id, smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+            self.assertEqual(record["result"], "pass")
+            self.assertIs(record["actual_response_shape"]["thinking_observed"], tokens > 0)
 
     def test_effort_allowances_include_input_even_at_full_output(self) -> None:
         for name in ("anthropic_plus_effort_medium", "anthropic_effort_low",
@@ -1284,7 +1356,7 @@ class EvidenceAndProfileTest(unittest.TestCase):
             })
 
         with (
-            patch.dict("os.environ", ECNU_API_KEY="test-key"),
+            patch.object(smoke_test.os, "environ", {**smoke_test.os.environ, "ECNU_API_KEY": "test-key"}),
             patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)),
             patch("sys.stdout", new_callable=io.StringIO) as output,
         ):

@@ -2,8 +2,8 @@
 
 [English](#english) · 中文
 
-面向 ECNU / ChatECNU 大模型开放平台的**非官方** Agent Skill：帮助 Agent 接入应用或 SDK、
-做好生产环境加固、排查故障，不必每次重新摸索文档没写清的差异。
+面向华东师范大学大模型开放平台（ChatECNU）的非官方 Agent Skill。
+帮助编程 Agent 发现可用能力、适配现有项目，并排查 SDK、官方说明和实际服务之间的差异。
 
 ## 安装与使用
 
@@ -11,96 +11,51 @@
 npx skills add JJasonSun/ecnu-api
 ```
 
-更新已有的全局安装：
+用 `npx skills update -p ecnu-api` 更新项目安装的版本，全局安装则将 `-p` 换成 `-g`。
 
-```bash
-npx skills update -g ecnu-api
-```
+> 用 $ecnu-api 看看学校有哪些接口适合给学生反馈分类，只有少数结果需要生成解释。
 
-示例请求：
+> 用 $ecnu-api 检查现有检索项目。保留文本索引，看看能否让候选页的图片参与排序。只分析，不调用 API。
 
-```text
-使用 $ecnu-api 把这个应用接到 ECNU 上，保留现有框架。
-只改接入部分和相关检查，不要发起真实请求。
-```
+接入代码可以离线编写。实际调用时通过环境变量 `ECNU_API_KEY` 或项目的密钥管理工具配置凭据。
+请勿在对话或仓库中暴露密钥、私人输入和原始响应。
 
-需要实际调用时，通过环境变量或密钥管理工具配置 `ECNU_API_KEY`。
-不要把真实密钥贴进对话，也不要提交到仓库。
+## 官方文档与项目实践
 
-## 相比官方文档增加了什么
+[官方文档](https://developer.ecnu.edu.cn/vitepress/llm/model.html)定义平台支持的接口。
+[Skill 入口](SKILL.md)按任务指向相应页面和本地经验。
 
-[官方文档](https://developer.ecnu.edu.cn/vitepress/llm/model.html)是权威依据且更新频繁，
-所以本 Skill 只链接、不复制，只保留文档没有提供给 Agent 的内容：
+- [模型选择](references/models.md)说明不同能力如何配合，以及何时可以省去额外调用。
+- [接入示例](references/examples.md)和[工程实践](references/engineering.md)覆盖协议差异、计费和请求失败后的处理。
+- [迁移检查](references/audit.md)和[排障](references/troubleshooting.md)帮助定位已有项目中的问题。实测观察附日期和复现用例，维护约定见 [AGENTS.md](AGENTS.md)。
 
-| 需求 | 位置 |
-|---|---|
-| 某个任务该用哪个协议、模型和官方页面 | [SKILL.md](SKILL.md) |
-| ECNU 专用的小配方，每个都有离线测试 | [配方](references/examples.md) |
-| 生产环境的并发、重试、超时、成本与错误处理 | [工程实践](references/engineering.md) |
-| 对现有接入做只读体检或迁移 | [体检](references/audit.md) |
-| 当前模型快照与账号相关页面 | [模型](references/models.md) |
-| 症状速查、当前实测差异及复现方式 | [排障](references/troubleshooting.md) |
-
-每条实测观察都对应 `scripts/smoke_test.py` 中的一个用例，ECNU 发版后可以复现或撤销。
-历史记录留在 Git 里：不再复现的观察会直接删除，不做归档。维护规则见 [AGENTS.md](AGENTS.md)。
-
-## 免责声明
-
-本社区 Skill 未获华东师范大学认可，与其无隶属关系。不要提交凭据、私人提示词、个人数据、
-原始实测响应、生成的媒体文件或一次性访问链接。
+本社区项目与华东师范大学无隶属关系，未获学校官方背书。
 
 ---
 
 ## English
 
-An unofficial Agent skill for building on the ECNU / ChatECNU LLM Open
-Platform: connect an application or SDK, harden it for production, and
-diagnose failures without rediscovering the same differences each time.
-
-### Install and use
+An unofficial Agent Skill for the ECNU / ChatECNU LLM Open Platform.
+Discover available capabilities, adapt an existing application and diagnose
+differences between SDK behavior, ECNU documentation and the live service.
 
 ```bash
 npx skills add JJasonSun/ecnu-api
 ```
 
-Update an existing global installation:
+Run `npx skills update -p ecnu-api` for a project install. Use `-g` for a global install.
 
-```bash
-npx skills update -g ecnu-api
-```
+> Use $ecnu-api to classify feedback with a fixed set of labels. Only a few cases need a written explanation.
 
-Example request:
+> Use $ecnu-api to check whether images could improve ranking while keeping our existing text index. No live calls.
 
-```text
-Use $ecnu-api to adapt this application to ECNU. Keep the current framework.
-Only change the integration and its relevant checks; do not make live requests.
-```
+Write code offline. Configure `ECNU_API_KEY` or the project's secret manager for
+live calls. Keep credentials, private inputs and raw responses out of chat and Git.
 
-Configure `ECNU_API_KEY` through the environment or a secret manager when
-execution is needed. Never paste a real key into chat or commit it.
+[ECNU documentation](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
+defines supported behavior. [Start here](SKILL.md) for [model choices](references/models.md),
+[recipes](references/examples.md), [engineering tradeoffs](references/engineering.md),
+[migrations](references/audit.md) and [dated observations](references/troubleshooting.md)
+with reproducible checks. See [maintainer guidance](AGENTS.md).
 
-### What this adds to the official docs
-
-The [official documentation](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
-is the contract and changes often, so the skill links to it instead of copying
-it, and keeps only what the docs do not give an Agent:
-
-| Need | Where |
-|---|---|
-| Which protocol, model and official page fit a task | [SKILL.md](SKILL.md) |
-| Small ECNU-specific recipes, each covered by an offline test | [Recipes](references/examples.md) |
-| Concurrency, retries, timeouts, cost and error handling in production | [Engineering](references/engineering.md) |
-| Read-only audit or migration of an existing integration | [Audit](references/audit.md) |
-| Current model snapshot and account pages | [Models](references/models.md) |
-| Symptoms, current live deviations, and how to rerun them | [Troubleshooting](references/troubleshooting.md) |
-
-Every live observation names a runner case in `scripts/smoke_test.py`, so it
-can be reproduced or retired after an ECNU release. History lives in Git:
-observations that no longer reproduce are deleted, not archived. Maintainer
-rules are in [AGENTS.md](AGENTS.md).
-
-### Disclaimer
-
-This community skill is not endorsed by or affiliated with East China Normal
-University. Never commit credentials, private prompts, personal data, raw live
-responses, generated media, or one-time access URLs.
+This community project is independent of East China Normal University and has no official endorsement.

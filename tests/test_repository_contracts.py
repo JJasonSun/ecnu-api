@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import validate_skill  # noqa: E402
+import smoke_test  # noqa: E402
 
 
 class RepositoryValidatorHelpersTest(unittest.TestCase):
@@ -122,6 +123,88 @@ class RepositoryValidatorHelpersTest(unittest.TestCase):
 
 
 class CurrentRepositoryContractsTest(unittest.TestCase):
+    @staticmethod
+    def _sdk_recipe(title: str) -> str:
+        examples = (ROOT / "references/examples.md").read_text(encoding="utf-8")
+        section = examples.split(f"## {title}\n", 1)[1].split("\n## ", 1)[0]
+        code, = re.findall(r"```python\n(.*?)\n```", section, re.S)
+        return code
+
+    def test_sdk_recipes_send_one_post_even_on_redirect_or_server_error(self) -> None:
+        import anthropic
+        import httpx2
+        import openai
+
+        chat = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}
+        message = {"type": "message", "role": "assistant", "stop_reason": "end_turn",
+                   "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        vectors = {"data": [{"index": i, "embedding": [0.1] * 1024, "object": "embedding"} for i in range(2)]}
+        recipes = (
+            ("OpenAI SDK", smoke_test.OPENAI_BASE + "/chat/completions", chat, openai.APIStatusError),
+            ("Anthropic SDK", smoke_test.ANTHROPIC_MESSAGES_URL, message, anthropic.APIStatusError),
+            ("LangChain embeddings", smoke_test.OPENAI_BASE + "/embeddings", vectors, openai.APIStatusError),
+        )
+
+        def respond(transport, request):
+            seen.append(request)
+            headers = {"location": "/redirected"} if status in (307, 308) else {}
+            return httpx2.Response(status, json=payload if status == 200 else {}, headers=headers, request=request)
+
+        with (
+            patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}),
+            patch.object(httpx2.HTTPTransport, "handle_request", respond),
+            patch("builtins.print"),
+        ):
+            for title, url, payload, error in recipes:
+                code = self._sdk_recipe(title)
+                for status in (200, 307, 308, 500):
+                    with self.subTest(title=title, status=status):
+                        seen = []
+                        namespace = {}
+                        if status == 200:
+                            exec(code, namespace)
+                            if title == "LangChain embeddings":
+                                self.assertEqual([len(v) for v in namespace["vectors"]], [1024, 1024])
+                            else:
+                                self.assertEqual(namespace["text"], "ok")
+                        else:
+                            with self.assertRaises(error) as raised:
+                                exec(code, namespace)
+                            self.assertEqual(raised.exception.status_code, status)
+                        self.assertEqual([(r.method, str(r.url)) for r in seen], [("POST", url)])
+                        request = seen[0]
+                        body = json.loads(request.content)
+                        self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+                        self.assertNotIn("x-api-key", request.headers)
+                        if title == "LangChain embeddings":
+                            self.assertEqual(body["input"], namespace["texts"])
+                            self.assertNotIn("dimensions", body)
+                        else:
+                            self.assertEqual(body["model"], "ecnu-plus")
+                            self.assertNotIn("reasoning_effort", body)
+
+    def test_sdk_recipes_reject_truncated_or_blank_replies(self) -> None:
+        import httpx2
+
+        for title, reason, text in (
+            ("OpenAI SDK", "length", "partial"), ("OpenAI SDK", "stop", "  "),
+            ("Anthropic SDK", "max_tokens", "partial"), ("Anthropic SDK", "end_turn", "  "),
+        ):
+            body = (
+                {"choices": [{"finish_reason": reason, "message": {"role": "assistant", "content": text}}]}
+                if title == "OpenAI SDK" else
+                {"type": "message", "stop_reason": reason, "content": [{"type": "text", "text": text}]}
+            )
+            code = self._sdk_recipe(title)
+            with (
+                self.subTest(title=title, reason=reason),
+                patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}),
+                patch.object(httpx2.HTTPTransport, "handle_request", return_value=httpx2.Response(200, json=body)) as send,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete|Empty"):
+                    exec(code, {})
+                self.assertEqual(send.call_count, 1)
+
     @staticmethod
     def _recipe_response(request, status, body):
         import requests
@@ -263,11 +346,8 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         })
 
     def test_engineering_failure_classifier_follows_side_effects(self) -> None:
-        text = (ROOT / "references/engineering.md").read_text(encoding="utf-8")
-        code, = re.findall(r"```python\n(.*?)\n```", text, re.S)
-        namespace = {}
-        exec(code, namespace)
-        classify = namespace["classify_failure"]
+        limit = 3
+        classify = partial(smoke_test.classify_failure, retry_limit=limit)
         cases = [
             (("/chat/completions", None, b"", True), "stop"),
             (("/images/generations", 502, b"Bad Gateway"), "stop"),
@@ -288,7 +368,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         self.assertIn("plain-text", summary)
         self.assertNotIn("plain-text", classify("/rerank", 500, b'{"error": {}}')[1])
         self.assertLessEqual(len(classify("/rerank", 400, b"x" * 1000)[1]), 220)
-        limit = namespace["MAX_RETRIES"]
+        self.assertNotIn("private", classify("/rerank", 500, "private error")[1])
         self.assertEqual(classify("/chat/completions", 429, b"", attempt=limit - 1)[0], "retry")
         action, summary = classify("/chat/completions", 429, b"", attempt=limit)
         self.assertEqual(action, "check-account")

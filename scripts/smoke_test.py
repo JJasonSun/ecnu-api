@@ -908,33 +908,48 @@ def _summarize_stream(body: bytes) -> dict[str, Any]:
     data_count = json_count = empty_count = text_count = reasoning_count = 0
     reasoning_length = 0
     usage_counters: dict[str, Any] = {}
-    done = False
+    done = error = malformed = False
+    finish_reason = None
     for line in body.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("event:") and line[6:].strip() == "error":
+            error = True
         if not line.startswith("data:"):
             continue
         data_count += 1
         data = line[5:].strip()
         if data == "[DONE]":
             done = True
-            continue
+            break
         if not data:
             empty_count += 1
             continue
         try:
             event = json.loads(data)
         except json.JSONDecodeError:
+            malformed = True
             continue
         json_count += 1
-        if isinstance(event, dict) and isinstance(event.get("usage"), dict):
+        if not isinstance(event, dict):
+            malformed = True
+            continue
+        if event.get("error") is not None or event.get("type") == "error":
+            error = True
+        if isinstance(event.get("usage"), dict):
             usage_counters = _usage_counters(event)
-        choices = event.get("choices") if isinstance(event, dict) else None
-        delta = choices[0].get("delta") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        choices = event.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        reason = first.get("finish_reason")
+        if reason is not None:
+            if finish_reason is not None and reason != finish_reason:
+                malformed = True
+            finish_reason = reason if reason in ("stop", "length", "content_filter", "tool_calls") else "other"
+        delta = first.get("delta")
         if not isinstance(delta, dict):
             empty_count += 1
             continue
         content = delta.get("content")
         reasoning = delta.get("reasoning_content")
-        if isinstance(content, str) and content:
+        if isinstance(content, str) and content.strip():
             text_count += 1
         if isinstance(reasoning, str) and reasoning:
             reasoning_count += 1
@@ -947,6 +962,9 @@ def _summarize_stream(body: bytes) -> dict[str, Any]:
         "text_delta_event_count": text_count,
         "empty_chunk_count": empty_count,
         "done_event_present": done,
+        "error_event_present": error,
+        "malformed_event_present": malformed,
+        "finish_reason": finish_reason,
         "reasoning_content_present": reasoning_count > 0,
         "reasoning_content_length": reasoning_length,
         "usage_keys": sorted(usage_counters),
@@ -1237,13 +1255,7 @@ def response_matches(kind: str, status: int | None, shape: Mapping[str, Any]) ->
         return True
     if kind == "models":
         return bool(shape.get("valid_json")) and bool(shape.get("model_ids"))
-    if kind == "chat":
-        return (
-            bool(shape.get("choice_count"))
-            and bool(shape.get("content_present"))
-            and bool(shape.get("usage_keys"))
-        )
-    if kind == "thinking":
+    if kind in {"chat", "thinking"}:
         return (
             bool(shape.get("choice_count"))
             and bool(shape.get("content_present"))
@@ -1273,7 +1285,13 @@ def response_matches(kind: str, status: int | None, shape: Mapping[str, Any]) ->
             kind != "thinking_tool" or bool(shape.get("reasoning_content_present"))
         )
     if kind == "stream":
-        return bool(shape.get("done_event_present")) and bool(shape.get("text_delta_event_count"))
+        return (
+            bool(shape.get("done_event_present"))
+            and bool(shape.get("text_delta_event_count"))
+            and shape.get("finish_reason") == "stop"
+            and not shape.get("error_event_present")
+            and not shape.get("malformed_event_present")
+        )
     if kind in {"responses", "responses_vision_compat"}:
         return (
             bool(shape.get("output_count"))
@@ -1335,16 +1353,33 @@ def _official_api_endpoint(endpoint: str) -> bool:
     return endpoint.startswith(OPENAI_BASE) or endpoint.startswith(ANTHROPIC_BASE)
 
 
-def _counter(counters: Mapping[str, Any], *path: str) -> float:
+def _counter(counters: Mapping[str, Any], *path: str) -> float | None:
     value: Any = counters
     for key in path:
         if not isinstance(value, dict):
-            return 0.0
+            return None
         value = value.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0.0
+        return None
     number = float(value)
-    return number if math.isfinite(number) and number >= 0 else 0.0
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _reasoning_tokens(counters: Mapping[str, Any]) -> float | None:
+    # Protocols may repeat the same counter. Missing is distinct from zero.
+    counts = (
+        _counter(counters, "reasoning_tokens"),
+        _counter(counters, "completion_tokens_details", "reasoning_tokens"),
+        _counter(counters, "output_tokens_details", "reasoning_tokens"),
+    )
+    return max((count for count in counts if count is not None), default=None)
+
+
+def thinking_observed(shape: Mapping[str, Any]) -> bool | None:
+    if shape.get("reasoning_content_present"):
+        return True
+    tokens = _reasoning_tokens(shape.get("usage_counters") or {})
+    return None if tokens is None else tokens > 0
 
 
 def _effective_dialog_model(model: str | None) -> str:
@@ -1405,18 +1440,25 @@ def estimate_consumed_credits(
     counters = shape.get("usage_counters")
     if not isinstance(counters, dict) or not counters:
         return spec.estimated_credits * multiplier, "planned conservative allowance; usage unavailable"
-    input_tokens = _counter(counters, "prompt_tokens") or _counter(counters, "input_tokens")
-    output_tokens = _counter(counters, "completion_tokens") or _counter(counters, "output_tokens")
-    cached_subset = _counter(counters, "prompt_tokens_details", "cached_tokens") or _counter(counters, "input_tokens_details", "cached_tokens")
-    separate_cache = _counter(counters, "cache_read_input_tokens")
-    uncached = max(input_tokens - cached_subset, 0.0)
+    input_tokens = _counter(counters, "prompt_tokens" if "prompt_tokens" in counters else "input_tokens")
+    output_tokens = _counter(counters, "completion_tokens" if "completion_tokens" in counters else "output_tokens")
+    reasoning = _reasoning_tokens(counters) or 0
+    cached_subset = (
+        _counter(counters, "prompt_tokens_details", "cached_tokens")
+        or _counter(counters, "input_tokens_details", "cached_tokens")
+        or 0
+    )
+    separate_cache = _counter(counters, "cache_read_input_tokens") or 0
+    uncached = max((input_tokens or 0) - cached_subset, 0.0)
     model = _effective_dialog_model(spec.model)
     miss_rate, hit_rate, output_rate = DIALOG_RATES[model]
     credits = (
         uncached * miss_rate
         + (cached_subset + separate_cache) * hit_rate
-        + output_tokens * output_rate
+        + max(output_tokens or 0, reasoning) * output_rate
     ) / 1_000_000
+    if input_tokens is None or output_tokens is None or output_tokens < reasoning or input_tokens < cached_subset:
+        return max(spec.estimated_credits, credits) * multiplier, "incomplete usage; larger of allowance and known token cost"
     if multiplier == 2:
         return credits * multiplier, f"{model} peak token estimate (2x at request start)"
     return credits, f"{model} base/off-peak token estimate; peak multiplier not applied"
@@ -1424,8 +1466,8 @@ def estimate_consumed_credits(
 
 def case_response_matches(
     spec: CaseSpec, status: int | None, shape: Mapping[str, Any]
-) -> bool:
-    """Apply the generic structure check plus small case-specific invariants."""
+) -> bool | None:
+    """Return None when a required observation is unavailable."""
     if (
         spec.case_id == "embedding_empty_array"
         and status == 200
@@ -1438,7 +1480,7 @@ def case_response_matches(
         if spec.case_id == "tts_invalid_voice":
             keys = set(shape.get("error_top_level_keys", []))
             return {"error", "request_id", "details"} <= keys
-        if spec.case_id == "effort_invalid_ecnu_plus" and "native_allowed" in shape:
+        if spec.model == "ecnu-plus" and spec.case_id.startswith("effort_") and "native_allowed" in shape:
             tiers = shape["native_allowed"]
             return all(isinstance(tier, str) for tier in tiers) and set(tiers) == set(PLUS_CHAT_TIERS)
     if not response_matches(spec.response_kind, status, shape):
@@ -1482,18 +1524,13 @@ def case_response_matches(
         return bool(shape.get("result_count")) and all(
             shape.get("documents_present", [])
         )
-    counters = shape.get("usage_counters") or {}
-    # A single count may appear in more than one field.
-    thinking = bool(
-        shape.get("reasoning_content_present")
-        or _counter(counters, "reasoning_tokens")
-        or _counter(counters, "completion_tokens_details", "reasoning_tokens")
-        or _counter(counters, "output_tokens_details", "reasoning_tokens")
-    )
-    if spec.case_id.startswith(("effort_only_", "effort_disabled_")):
-        return not thinking
-    if spec.response_kind == "thinking" or spec.case_id in {"responses_max_effort_low", "anthropic_effort_low"}:
-        return thinking
+    if spec.case_id.startswith(("effort_only_", "effort_disabled_")) or spec.case_id in {
+        "responses_max_effort_none", "anthropic_effort_none",
+    }:
+        thinking = thinking_observed(shape)
+        return None if thinking is None else not thinking
+    if spec.response_kind == "thinking":
+        return thinking_observed(shape)
     if spec.case_id == "decision_three_types":
         return shape.get("answer_types") == DECISION_EXPECTED_TYPES
     if spec.case_id == "tts_xiayu_pcm":
@@ -1505,8 +1542,6 @@ def case_response_matches(
         "anthropic_max_vision_compatibility",
     }:
         return shape.get("vision_behavior") in {"accept", "strip-image", "other"}
-    if spec.case_id in {"responses_max_effort_none", "anthropic_effort_none"}:
-        return not thinking
     return True
 
 
@@ -1727,7 +1762,7 @@ def anthropic_sdk_executor(payload: Mapping[str, Any]) -> CustomExecutor:
         except ImportError:
             return SkipExecution(requirement)
         transport = RecordingHttpxTransport(httpx2.HTTPTransport())
-        client_http = httpx2.Client(transport=transport, timeout=context.timeout)
+        client_http = httpx2.Client(transport=transport, timeout=context.timeout, follow_redirects=False)
         try:
             client = Anthropic(api_key=context.api_key, base_url=ANTHROPIC_BASE, timeout=context.timeout, max_retries=0, http_client=client_http)
             response = _raw_sdk_response(
@@ -2104,7 +2139,7 @@ def _chat_response_cases() -> list[CaseSpec]:
             endpoint,
             "ecnu-plus",
             stream,
-            "Streaming emits data events, text deltas, and [DONE].",
+            "Plain Chat streams text, finish_reason stop and [DONE] without an error event.",
             "stream",
             (200,),
             cost=0.04,
@@ -2149,7 +2184,8 @@ def _chat_response_cases() -> list[CaseSpec]:
         effort_rows.append((
             f"effort_{tier}_ecnu_plus", "ecnu-plus", {**enabled, "reasoning_effort": tier},
             "thinking" if supported else "chat", (200,) if supported else (400, 422),
-            f"ecnu-plus Chat Completions documents {', '.join(PLUS_CHAT_TIERS)}. Check any reported native tiers.",
+            f"ecnu-plus Chat Completions documents {', '.join(PLUS_CHAT_TIERS)}. Check any reported native tiers "
+            "against https://developer.ecnu.edu.cn/vitepress/llm/thinking.html.",
         ))
     effort_rows.append((
         "effort_undocumented_ecnu_max", "ecnu-max", {**enabled, "reasoning_effort": "medium"},
@@ -2707,6 +2743,28 @@ def _local_401_has_control(context: RunContext, spec: CaseSpec) -> bool:
     return bool(context.state.get("valid_auth_observed"))
 
 
+def classify_failure(
+    endpoint: str, status: int | None, body: bytes | str, transport_error: bool = False,
+    attempt: int = 0, retry_limit: int = 0,
+) -> tuple[str, str]:
+    """Suggest an application action without echoing the error or replaying requests."""
+    if transport_error or status is None or status >= 500:
+        lookup = endpoint.endswith(("/embeddings", "/rerank", "/systemone"))
+        action = "retry" if lookup and attempt < retry_limit else "stop"
+        label = "ambiguous outcome"
+        raw = body.encode() if isinstance(body, str) else body
+        if status is not None and raw and parse_json(raw) is None:
+            label += " with a plain-text error"
+        return action, label
+    if status == 429:
+        if attempt >= retry_limit:
+            return "check-account", "check the rolling quota"
+        return "retry", "wait for in-flight requests and check quota"
+    if status in (401, 403):
+        return "check-account", "check token status, model access and IP allowlist"
+    return "fix-request", "check request parameters and model support"
+
+
 def run_one(context: RunContext, spec: CaseSpec, *, at: datetime | None = None) -> dict[str, Any]:
     if context.stop_reason:
         return skipped_record(spec, context.stop_reason)
@@ -2724,6 +2782,8 @@ def run_one(context: RunContext, spec: CaseSpec, *, at: datetime | None = None) 
     response = executed.response
     shape = summarize_response(spec.response_kind, response, secrets=(context.api_key,))
     shape.update(sanitize_value(dict(executed.shape_updates), (context.api_key,)))
+    if response.status == 200 and ("effort_" in spec.case_id or spec.response_kind == "thinking"):
+        shape["thinking_observed"] = thinking_observed(shape)
     if spec.model and isinstance(shape.get("model"), str):
         shape["response_model_matches_request"] = shape["model"] == spec.model
     consumed, credit_basis = estimate_consumed_credits(spec, response.status, shape, multiplier=multiplier)
@@ -2758,14 +2818,30 @@ def run_one(context: RunContext, spec: CaseSpec, *, at: datetime | None = None) 
     elif response.status not in spec.expected_statuses:
         result = "mismatch"
         notes = ["observed status differs from the documented expectation"]
+        if response.status is not None and response.status >= 400:
+            action, hint = classify_failure(spec.endpoint, response.status, response.body)
+            notes.append(f"{action}: {hint}")
     elif spec.response_kind == "stream" and not response.headers.get(
         "content-type", ""
     ).startswith("text/event-stream"):
         result = "mismatch"
         notes = ["stream body was not returned with an SSE content type"]
-    elif not case_response_matches(spec, response.status, shape):
+    elif spec.response_kind == "stream" and shape.get("error_event_present"):
+        result = "mismatch"
+        notes = ["stream contained an error event"]
+    elif spec.response_kind == "stream" and (
+        shape.get("malformed_event_present") or not shape.get("done_event_present") or not shape.get("finish_reason")
+    ):
+        result = "inconclusive"
+        notes = ["stream was malformed or incomplete; the POST was not retried"]
+    elif (matches := case_response_matches(spec, response.status, shape)) is None:
+        result = "inconclusive"
+        notes = ["no reasoning content or explicit reasoning token count to verify the thinking setting"]
+    elif not matches:
         result = "mismatch"
         notes = ["status matched but required response structure did not"]
+        if "thinking_observed" in shape and response_matches(spec.response_kind, response.status, shape):
+            notes = ["observed reasoning differs from the documented thinking setting"]
     elif executed.attempts > 1:
         result = "mismatch"
         notes = ["transport attempted the POST more than once"]
@@ -2806,7 +2882,9 @@ def run_one(context: RunContext, spec: CaseSpec, *, at: datetime | None = None) 
     elif spec.requires_valid_auth:
         if response.status in {401, 403} and not local_401_accepted:
             context.stop_reason = f"conservative stop after authenticated HTTP {response.status}"
-        elif response.transport_error and spec.method == "POST" and executed.attempts:
+        elif spec.method == "POST" and executed.attempts and (
+            response.transport_error or (spec.response_kind == "stream" and result == "inconclusive")
+        ):
             context.stop_reason = "conservative stop after an ambiguous authenticated POST"
 
     return make_case_record(

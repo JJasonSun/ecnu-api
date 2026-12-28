@@ -7,23 +7,28 @@ private prompts or reasoning.
 
 ## Start from the symptom
 
-The **Evidence** column says where a row comes from: the official docs, or a
-live observation with its date (Asia/Shanghai, ECNU's time zone; runner
-reports use UTC) and the [runner case](#run-a-live-check) that reproduces it. Observations are not guarantees; any ECNU release can change
-them, so rerun the case before relying on an old one.
+Each row links to the official docs or identifies a dated observation and
+its [runner case](#run-a-live-check). Dates use Asia/Shanghai, reports use UTC.
+The 2026-12-29 observations used Windows 11, Python 3.14.2, OpenAI 3.76.1,
+Anthropic 2.25.0 and langchain-openai 1.8.11. Recheck after releases.
 
 | Symptom | What is happening and what to do | Evidence |
 |---|---|---|
 | Chat accepts an undocumented effort | `ecnu-plus` accepted `medium` and `max`, and `ecnu-max` accepted `medium`. Effective tiers are unknown. Use [Chat tiers](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html) for new code and check [compatibility mappings](examples.md#thinking-and-tool-history) separately | 2026-12-29 `effort_medium_ecnu_plus`, `effort_max_ecnu_plus`, `effort_undocumented_ecnu_max` |
 | An invalid effort returns conflicting advice | The `ecnu-plus` 422 body lists `medium` in `detail.native_allowed` where the [Chat contract](https://developer.ecnu.edu.cn/vitepress/llm/api/completions.html) lists `high`. Do not build a selector from this error | 2026-12-29 `effort_invalid_ecnu_plus` |
-| Reasoning tokens appear with no `thinking` field | Sending only `reasoning_effort` triggered thinking on both chat models despite the [documented default](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html). Omit effort when thinking should be off and check [usage](engineering.md#responses-you-should-not-over-trust) | 2026-12-29 `effort_only_ecnu_max`, `effort_only_ecnu_plus` |
+| Reasoning tokens appear with no `thinking` field | Sending only `reasoning_effort` triggered thinking on both chat models despite the [documented default](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html). Omit effort when thinking should be off and check [usage](engineering.md#responses-and-usage) | 2026-12-29 `effort_only_ecnu_max`, `effort_only_ecnu_plus` |
 | Overlong [embedding input](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html) succeeds | A successful response cannot rule out truncation. Chunk locally | 2026-12-29 `embedding_8193_chars` |
 | Overlong [rerank document](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html) succeeds | Rerank bounded chunks and map each result back to its document | 2026-12-29 `rerank_document_8193` |
 | Out-of-range `temperature` succeeds | The applied value is unknown. Enforce the [sampling range](https://developer.ecnu.edu.cn/vitepress/llm/api/completions.html) locally | 2026-12-29 `error_unsupported_parameter_value` |
 | `401` / `403` | Check token status and the egress IP allowlist. For Decision, also verify model assignment | [docs](https://developer.ecnu.edu.cn/vitepress/llm/error.html), [Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html) |
 | `400` / `422` | Inspect `detail` and `error`. Check the requested protocol and field types. For Decision, use `noul` for yes/no questions | [docs](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html) |
 | `429` | Check [in-flight requests](engineering.md#concurrency) and remaining quota before retrying | [docs](https://developer.ecnu.edu.cn/vitepress/llm/limit.html) |
-| Timeout after a POST | Check running requests and follow the [retry table](engineering.md#retries-follow-side-effects-not-status-codes) | [docs](https://developer.ecnu.edu.cn/vitepress/llm/release.html) |
+| Timeout after a POST | Check running requests and follow the [retry guidance](engineering.md#retries) | [docs](https://developer.ecnu.edu.cn/vitepress/llm/release.html) |
+
+For [stream and usage checks](engineering.md#responses-and-usage), missing
+evidence can leave the result inconclusive. Responses and Messages cases for
+`low` and `medium` test acceptance. Read `thinking_observed` separately.
+A null value means unknown. No token count proves which tier was applied.
 
 ## Run a live check
 
@@ -63,12 +68,6 @@ across reruns. Image and TTS cases need explicit authorization for those charges
 | `inconclusive` | No supportable conclusion, such as a transport failure |
 | `skipped` | No request ran |
 
-Keep reports under the ignored `.live-artifacts/` directory.
-
-## Keeping this page current
-
-Last checked on 2026-12-29 Asia/Shanghai. All linked ECNU pages reviewed
-and `--profile all` run on Windows 11 with Python 3.14.2, OpenAI 3.76.1,
-Anthropic 2.25.0 and langchain-openai 1.8.11.
-After an ECNU release, compare the endpoint pages with the case expectations
-before rerunning. Remove resolved deviations and date only reproduced ones.
+Keep reports under the ignored `.live-artifacts/` directory. For automated checks,
+`--strict` fails on mismatches, inconclusive results and skipped cases that
+are required or explicitly requested.
