@@ -35,7 +35,7 @@ Manage Python with `uv`; do not assume `python3` is on PATH (e.g. on Windows).
 
 ```bash
 uv run --no-project python scripts/validate_skill.py
-uv run --no-project --with requests --with httpx --with openai --with anthropic python -m unittest discover -s tests -v
+uv run --no-project --with requests --with httpx --with httpx2 --with openai --with anthropic --with langchain-openai python -m unittest discover -s tests -v
 uv run --no-project python -m compileall scripts tests
 uvx --from skills-ref agentskills validate "$PWD"
 git diff --check

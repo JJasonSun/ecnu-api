@@ -977,6 +977,28 @@ class PreflightMatcherTest(unittest.TestCase):
             )
         )
 
+    def test_anthropic_sdk_posts_once_to_messages_endpoint(self) -> None:
+        import httpx2
+
+        spec = self.case("anthropic_sdk_plus")
+        requests = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            requests.append((request.method, str(request.url), json.loads(request.content)))
+            return httpx2.Response(200, json={
+                "model": "ecnu-plus", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+            })
+
+        with smoke_test.temporary_artifacts() as directory:
+            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(1.0))
+            with patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)):
+                record = smoke_test.run_one(context, spec)
+
+        self.assertEqual(record["result"], "pass", record["actual_response_shape"])
+        self.assertEqual(requests, [("POST", spec.endpoint, spec.payload_factory(context))])
+        self.assertEqual(record["actual_response_shape"]["request_attempt_count"], 1)
+
     def test_anthropic_model_labels_are_diagnostic(self) -> None:
         for case_id in (
             "anthropic_plus", "anthropic_max", "anthropic_max_1m",
