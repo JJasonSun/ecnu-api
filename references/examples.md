@@ -125,9 +125,9 @@ Do not infer mask, multiple references, transparency, fixed edit dimensions,
 or guaranteed character consistency from the editing capability. The editing
 page does not specify upload size/format limits; do not copy the VL limits.
 
-Direct HTTP editing fragment; `image_path` names a local image approved for
-upload and `prompt` is the editing instruction. Requires `requests`; no SDK
-change is needed. This makes one request with no automatic retry:
+For direct HTTP editing, `image_path` names a local image approved for upload
+and `prompt` is the editing instruction. This example uses `requests` to send
+one POST without following redirects or retrying.
 
 ```python
 import base64
@@ -143,8 +143,10 @@ with open(image_path, "rb") as source:
         data={"model": "ecnu-image", "prompt": prompt, "response_format": "b64_json"},
         files={"image": source},
         timeout=120,
+        allow_redirects=False,
     )
-response.raise_for_status()
+if not 200 <= response.status_code < 300:
+    raise requests.HTTPError(f"Image edit failed with HTTP {response.status_code}", response=response)
 body = response.json()
 if not isinstance(body, dict) or body.get("err_message"):
     raise RuntimeError("Image edit failed; no output accepted")
@@ -212,8 +214,8 @@ free, so one manual resend after a timeout does not risk a duplicate action;
 do not add parallel retries, which hit concurrency `429`. Recheck the quota
 page before assuming it is still free.
 
-Direct HTTP fragment; `state` and `questions` are already prepared as above.
-Requires `requests`. This makes one request with no automatic retry:
+Prepare `state` and `questions` as above. This example uses `requests` to send
+one POST without following redirects or retrying.
 
 ```python
 import os
@@ -228,8 +230,9 @@ response = requests.post(
     headers={"Authorization": f"Bearer {os.environ['ECNU_API_KEY']}"},
     json={"model": "ecnu-decision", "state": state, "questions": questions},
     timeout=190,  # the gateway itself times out at about 180 seconds
+    allow_redirects=False,
 )
-if response.status_code >= 400:
+if not 200 <= response.status_code < 300:
     raise RuntimeError(f"Decision request failed with HTTP {response.status_code}; inspect detail or error")
 body = response.json()
 answers = body.get("answers") if isinstance(body, dict) else None

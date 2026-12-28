@@ -122,6 +122,19 @@ class RepositoryValidatorHelpersTest(unittest.TestCase):
 
 
 class CurrentRepositoryContractsTest(unittest.TestCase):
+    @staticmethod
+    def _recipe_response(request, status, body):
+        import requests
+
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = status
+        if status in (307, 308):
+            response.headers["Location"] = "/redirected"
+        response._content = json.dumps(body).encode()
+        return response
+
     def test_image_edit_recipe_multipart_and_output_validation(self) -> None:
         import requests
 
@@ -131,34 +144,38 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         image_bytes = b"synthetic source image"
         edited_bytes = b"synthetic edited image"
         requests_seen = []
-        bodies = [
-            {"data": [{"b64_json": base64.b64encode(edited_bytes).decode()}]},
-            {"err_message": "rejected", "data": [{"revised_prompt": "****"}]},
-            {"data": [{"revised_prompt": "instruction only"}]},
-            {"data": [{"b64_json": "not base64!"}]},
-            {"data": []},
+        good = {"data": [{"b64_json": base64.b64encode(edited_bytes).decode()}]}
+        cases = [
+            (200, good),
+            (200, {"err_message": "rejected", "data": [{"revised_prompt": "****"}]}),
+            (200, {"data": [{"revised_prompt": "instruction only"}]}),
+            (200, {"data": [{"b64_json": "not base64!"}]}),
+            (200, {"data": []}),
+            (307, good),
+            (308, good),
         ]
 
         def send(request, **kwargs):
+            self.assertEqual(len(requests_seen), index, "unexpected second request")
             requests_seen.append(request)
             self.assertEqual(kwargs["timeout"], 120)
-            response = requests.Response()
-            response.status_code = 200
-            response._content = json.dumps(body).encode()
-            return response
+            return self._recipe_response(request, status, body)
 
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.png"
             source.write_bytes(image_bytes)
             # Restoring the whole process environment loses empty Git settings on Windows.
             with patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}), \
-                    patch("requests.sessions.Session.send", side_effect=send):
-                for index, body in enumerate(bodies):
-                    with self.subTest(body=index):
+                    patch("requests.adapters.HTTPAdapter.send", side_effect=send):
+                for index, (status, body) in enumerate(cases):
+                    with self.subTest(case=index, status=status):
                         namespace = {"image_path": source, "prompt": "Keep the subject; change the sky"}
                         if index == 0:
                             exec(code, namespace)
                             self.assertEqual(namespace["edited_bytes"], edited_bytes)
+                        elif status != 200:
+                            with self.assertRaisesRegex(requests.HTTPError, f"HTTP {status}"):
+                                exec(code, namespace)
                         else:
                             with self.assertRaises((RuntimeError, ValueError)):
                                 exec(code, namespace)
@@ -170,7 +187,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
                     with self.subTest(prompt_length=len(prompt) if prompt else 0):
                         with self.assertRaises(ValueError):
                             exec(code, {"image_path": source, "prompt": prompt})
-                self.assertEqual(len(requests_seen), len(bodies))
+                self.assertEqual(len(requests_seen), len(cases))
 
         request = requests_seen[0]
         self.assertEqual(request.method, "POST")
@@ -189,8 +206,6 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         self.assertEqual(fields["image"].get_payload(decode=True), image_bytes)
 
     def test_decision_recipe_posts_systemone_and_validates_answers(self) -> None:
-        import requests
-
         text = (ROOT / "references/examples.md").read_text(encoding="utf-8")
         section = text.split("## Structured decision\n", 1)[1].split("\n## ", 1)[0]
         code, = re.findall(r"```python\n(.*?)\n```", section, re.S)
@@ -201,7 +216,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             "complete": {"type": "noul", "noul": 0.6, "probabilities": {"yes": 0.6, "no": 0.4}, "confidence": 0.6},
             "quality": {"type": "score", "score": 1.5, "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6}, "confidence": 0.6},
         }
-        bodies = [
+        cases = [
             (200, {"answers": good}),
             (200, {"answers": {"topic": good["topic"]}}),
             (200, {"answers": {**good, "topic": {**good["topic"], "probabilities": {"math": 0.7, "physics": 0.7}}}}),
@@ -212,31 +227,34 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             (200, {"answers": {**good, "topic": {**good["topic"], "probabilities": {"math": 1.0, "physics": 0.0}, "confidence": True}}}),
             (422, {"detail": [{"msg": "state must not be null"}]}),
             (400, {"error": {"message": "context overflow"}}),
+            (307, {"answers": good}),
+            (308, {"answers": good}),
         ]
         sent = []
 
         def send(request, **kwargs):
+            self.assertEqual(len(sent), index, "unexpected second request")
             sent.append(request)
             self.assertEqual(kwargs["timeout"], 190)
-            response = requests.Response()
-            response.status_code, body = bodies[len(sent) - 1]
-            response._content = json.dumps(body).encode()
-            return response
+            return self._recipe_response(request, status, body)
 
         with patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}), \
-                patch("requests.sessions.Session.send", side_effect=send):
-            for index in range(len(bodies)):
-                with self.subTest(body=index):
+                patch("requests.adapters.HTTPAdapter.send", side_effect=send):
+            for index, (status, body) in enumerate(cases):
+                with self.subTest(case=index, status=status):
                     namespace = {"state": "Submitted answer: 3", "questions": questions}
                     if index == 0:
                         exec(code, namespace)
+                    elif status != 200:
+                        with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                            exec(code, namespace)
                     else:
                         with self.assertRaises(RuntimeError):
                             exec(code, namespace)
             for state, invalid in (("x", {}), ("x", {str(i): {} for i in range(65)}), (None, questions)):
                 with self.assertRaises(ValueError):
                     exec(code, {"state": state, "questions": invalid})
-        self.assertEqual(len(sent), len(bodies))
+        self.assertEqual(len(sent), len(cases))
         request = sent[0]
         self.assertEqual(request.url, "https://chat.ecnu.edu.cn/open/api/v1/systemone")
         self.assertEqual(request.headers["Authorization"], "Bearer test-key")
