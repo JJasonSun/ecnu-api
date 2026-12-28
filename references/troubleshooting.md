@@ -37,8 +37,11 @@ price boundary will be billed.
 
 Use whichever Python launcher the machine has (`python3`, `python`, `py`, or
 `uv run --no-project python`); `python3` is often missing on Windows.
-The `anthropic_sdk_plus` case requires `anthropic>=1.0.0` and `httpx2`.
-The raw Anthropic HTTP checks work without either package.
+
+SDK checks use `httpx2`. For OpenAI, prefer `openai>=3` or install
+`openai[httpx2]>=2.47.0,<3` for a 2.x project. LangChain checks also require
+`langchain-openai`. The `anthropic_sdk_plus` case requires `anthropic>=1.0.0`.
+Raw HTTP checks use the Python standard library.
 
 ```bash
 python scripts/smoke_test.py --help

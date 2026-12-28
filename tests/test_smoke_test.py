@@ -201,7 +201,7 @@ class EmbeddingContractTest(unittest.TestCase):
             smoke_test.build_embedding_payload([1, 2])  # type: ignore[arg-type]
 
     @unittest.skipUnless(
-        importlib.util.find_spec("httpx")
+        importlib.util.find_spec("httpx2")
         and importlib.util.find_spec("langchain_openai"),
         "optional LangChain dependencies are not installed",
     )
@@ -214,15 +214,15 @@ class EmbeddingContractTest(unittest.TestCase):
 
 
 class TransportBudgetAndCleanupTest(unittest.TestCase):
-    @unittest.skipUnless(importlib.util.find_spec("httpx"), "httpx is not installed")
+    @unittest.skipUnless(importlib.util.find_spec("httpx2"), "httpx2 is not installed")
     def test_sdk_transport_bounds_response_before_client_parse(self) -> None:
-        import httpx
+        import httpx2
 
-        inner = httpx.MockTransport(
-            lambda request: httpx.Response(200, stream=httpx.ByteStream(b"x" * 11))
+        inner = httpx2.MockTransport(
+            lambda request: httpx2.Response(200, stream=httpx2.ByteStream(b"x" * 11))
         )
         transport = smoke_test.RecordingHttpxTransport(inner)
-        client = httpx.Client(transport=transport)
+        client = httpx2.Client(transport=transport)
         try:
             with patch.object(smoke_test, "MAX_RESPONSE_BYTES", 10):
                 response = client.get("https://example.test/test")
@@ -1271,6 +1271,32 @@ class StructuredOutputTest(unittest.TestCase):
 
 
 class EvidenceAndProfileTest(unittest.TestCase):
+    def test_openai_sdk_chat_report(self) -> None:
+        import httpx2
+
+        requests = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            requests.append((request.method, str(request.url)))
+            return httpx2.Response(200, json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            })
+
+        with (
+            patch.dict("os.environ", ECNU_API_KEY="test-key"),
+            patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            code = smoke_test.main(["--profile", "core", "--case", "openai_sdk_chat", "--strict"])
+
+        report = json.loads(output.getvalue())
+        self.assertEqual(code, 0, report["cases"][0]["notes"])
+        self.assertEqual(requests, [("POST", smoke_test.OPENAI_BASE + "/chat/completions")])
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["environment"]["httpx2_version"], httpx2.__version__)
+        self.assertNotIn("httpx_version", report["environment"])
+
     def test_case_record_has_exact_required_schema(self) -> None:
         spec = smoke_test.build_cases()[0]
         record = smoke_test.skipped_record(spec, "offline")

@@ -323,7 +323,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             self.assertEqual(validate_skill.collect_errors(root), [])
 
     def test_openai_tool_recipe_preserves_returned_fields(self) -> None:
-        import httpx
+        import httpx2
         from openai import OpenAI
 
         text = (ROOT / "references/examples.md").read_text(encoding="utf-8")
@@ -343,7 +343,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
 
                 def respond(request):
                     requests.append(json.loads(request.content))
-                    return httpx.Response(200, json={
+                    return httpx2.Response(200, json={
                         "id": "test-completion", "object": "chat.completion", "created": 0,
                         "model": "ecnu-max", "choices": [{
                             "index": 0,
@@ -356,7 +356,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
 
                 with OpenAI(
                     api_key="test-key", base_url="https://example.test/v1",
-                    http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+                    http_client=httpx2.Client(transport=httpx2.MockTransport(respond)),
                     max_retries=0,
                 ) as client:
                     messages = [{"role": "user", "content": "Echo ping"}]

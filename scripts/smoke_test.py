@@ -1630,14 +1630,15 @@ def _sdk_error(exc: Exception, transport: Any = None) -> HttpResult:
 class RecordingHttpxTransport:
     """Sync wrapper used to prove SDK POST attempt counts."""
 
-    def __init__(self, inner: Any, httpx_module: Any = None):
+    def __init__(self, inner: Any):
         self.inner = inner
-        self.httpx = httpx_module
         self.attempt_count = 0
         self.json_bodies: list[Any] = []
         self.response_limit_exceeded = False
 
     def handle_request(self, request_obj: Any) -> Any:
+        import httpx2
+
         self.attempt_count += 1
         content = request_obj.read()
         try:
@@ -1645,14 +1646,10 @@ class RecordingHttpxTransport:
         except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
             self.json_bodies.append(None)
         response = self.inner.handle_request(request_obj)
-        httpx = self.httpx
-        if httpx is None:
-            import httpx
-
         owner = self
         inner_stream = response.stream
 
-        class BoundedStream(httpx.SyncByteStream):
+        class BoundedStream(httpx2.SyncByteStream):
             def __iter__(self) -> Iterable[bytes]:
                 total = 0
                 for chunk in inner_stream:
@@ -1689,15 +1686,19 @@ def _raw_sdk_response(raw: Any, transport: Any) -> HttpResult:
     )
 
 
+OPENAI_HTTP_REQUIREMENTS = "openai>=2.47.0 and httpx2"
+LANGCHAIN_REQUIREMENT = f"LangChain checks require langchain-openai, {OPENAI_HTTP_REQUIREMENTS}"
+
+
 def openai_sdk_executor(resource: str, payload: Mapping[str, Any]) -> CustomExecutor:
     def execute(context: RunContext, spec: CaseSpec) -> Execution | SkipExecution:
         try:
-            import httpx
-            from openai import OpenAI
+            import httpx2
+            from openai import DefaultHttpx2Client, OpenAI
         except ImportError:
-            return SkipExecution("optional openai/httpx dependency is not installed")
-        transport = RecordingHttpxTransport(httpx.HTTPTransport())
-        client_http = httpx.Client(transport=transport, timeout=context.timeout)
+            return SkipExecution(f"OpenAI SDK check requires {OPENAI_HTTP_REQUIREMENTS}")
+        transport = RecordingHttpxTransport(httpx2.HTTPTransport())
+        client_http = DefaultHttpx2Client(transport=transport, timeout=context.timeout, follow_redirects=False)
         try:
             client = OpenAI(api_key=context.api_key, base_url=OPENAI_BASE, timeout=context.timeout, max_retries=0, http_client=client_http)
             target: Any = client
@@ -1725,7 +1726,7 @@ def anthropic_sdk_executor(payload: Mapping[str, Any]) -> CustomExecutor:
             from anthropic import Anthropic
         except ImportError:
             return SkipExecution(requirement)
-        transport = RecordingHttpxTransport(httpx2.HTTPTransport(), httpx2)
+        transport = RecordingHttpxTransport(httpx2.HTTPTransport())
         client_http = httpx2.Client(transport=transport, timeout=context.timeout)
         try:
             client = Anthropic(api_key=context.api_key, base_url=ANTHROPIC_BASE, timeout=context.timeout, max_retries=0, http_client=client_http)
@@ -1742,17 +1743,18 @@ def anthropic_sdk_executor(payload: Mapping[str, Any]) -> CustomExecutor:
 
 def run_langchain_mock_capture() -> tuple[dict[str, Any], int]:
     """Use local MockTransport to observe the exact LangChain request body."""
-    import httpx
+    import httpx2
+    from openai import DefaultHttpx2Client
     from langchain_openai import OpenAIEmbeddings
 
     def handler(request_obj: Any) -> Any:
         body = json.loads(request_obj.content)
         input_value = body.get("input")
         count = len(input_value) if isinstance(input_value, list) else 1
-        return httpx.Response(200, json={"object": "list", "data": [{"object": "embedding", "index": index, "embedding": [0.0] * 1024} for index in range(count)], "model": "ecnu-embedding-small", "usage": {"prompt_tokens": 1, "total_tokens": 1}})
+        return httpx2.Response(200, json={"object": "list", "data": [{"object": "embedding", "index": index, "embedding": [0.0] * 1024} for index in range(count)], "model": "ecnu-embedding-small", "usage": {"prompt_tokens": 1, "total_tokens": 1}})
 
-    transport = RecordingHttpxTransport(httpx.MockTransport(handler))
-    client_http = httpx.Client(transport=transport)
+    transport = RecordingHttpxTransport(httpx2.MockTransport(handler))
+    client_http = DefaultHttpx2Client(transport=transport, follow_redirects=False)
     try:
         embeddings = OpenAIEmbeddings(api_key="offline-test-key", base_url=OPENAI_BASE, model="ecnu-embedding-small", check_embedding_ctx_length=False, max_retries=0, http_client=client_http)
         vectors = embeddings.embed_documents(["one", "two"])
@@ -1772,7 +1774,7 @@ def langchain_capture_executor(context: RunContext, spec: CaseSpec) -> Execution
     try:
         shape, attempts = run_langchain_mock_capture()
     except ImportError:
-        return SkipExecution("optional langchain-openai/httpx dependency is not installed")
+        return SkipExecution(LANGCHAIN_REQUIREMENT)
     except Exception as exc:
         return Execution(HttpResult(None, {}, b"", type(exc).__name__), "langchain-openai local mock", 0)
     response = HttpResult(200, {"content-type": "application/json"}, json.dumps(shape).encode())
@@ -1781,12 +1783,13 @@ def langchain_capture_executor(context: RunContext, spec: CaseSpec) -> Execution
 
 def langchain_live_executor(context: RunContext, spec: CaseSpec) -> Execution | SkipExecution:
     try:
-        import httpx
+        import httpx2
+        from openai import DefaultHttpx2Client
         from langchain_openai import OpenAIEmbeddings
     except ImportError:
-        return SkipExecution("optional langchain-openai/httpx dependency is not installed")
-    transport = RecordingHttpxTransport(httpx.HTTPTransport())
-    client_http = httpx.Client(transport=transport, timeout=context.timeout)
+        return SkipExecution(LANGCHAIN_REQUIREMENT)
+    transport = RecordingHttpxTransport(httpx2.HTTPTransport())
+    client_http = DefaultHttpx2Client(transport=transport, timeout=context.timeout, follow_redirects=False)
     try:
         embeddings = OpenAIEmbeddings(api_key=context.api_key, base_url=OPENAI_BASE, model="ecnu-embedding-small", check_embedding_ctx_length=False, max_retries=0, timeout=context.timeout, http_client=client_http)
         vector = embeddings.embed_query("smoke test")
@@ -2871,7 +2874,7 @@ def main(argv: list[str] | None = None) -> int:
         context.state.clear()
 
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "environment": {
             "tested_at_utc": utc_now(),
             "test_timezone": "UTC",
@@ -2882,7 +2885,7 @@ def main(argv: list[str] | None = None) -> int:
             "anthropic_version": package_version("anthropic"),
             "langchain_openai_version": package_version("langchain-openai"),
             "requests_version": package_version("requests"),
-            "httpx_version": package_version("httpx"),
+            "httpx2_version": package_version("httpx2"),
             "account_type": redact_text(args.account_type, (api_key,))[:100],
             "network_environment": redact_text(args.network_environment, (api_key,))[:100],
         },
