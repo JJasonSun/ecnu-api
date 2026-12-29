@@ -26,6 +26,11 @@ dated observations and optional advice. Upstream features and one project's
 results alone cannot establish platform support. Keep changing values in one
 place unless working code needs them. History belongs in Git.
 
+Keep live cases that change an integration choice, reproduce an ECNU deviation
+or protect against a concrete risk. Explore other questions as needed. Retire
+resolved cases without lasting regression value. Test the outcomes that matter
+to callers. Keep case selection and report formatting flexible.
+
 Recheck the affected pages, examples and case expectations when ECNU changes.
 Use offline tests for calculation or serialization changes, targeted cases for
 changed service behavior, and broader regression for shared transport changes.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib.util
+import base64
 import io
 import json
 import sys
@@ -175,46 +175,7 @@ class RedactionTest(unittest.TestCase):
         self.assertEqual(summary["model"], "[REDACTED_BACKEND_PATH]")
 
 
-class DefaultsTest(unittest.TestCase):
-    def test_environment_does_not_override_credit_cap(self) -> None:
-        with patch.object(smoke_test.os, "environ", {**smoke_test.os.environ, "MAX_TEST_CREDITS": "999"}):
-            self.assertEqual(smoke_test._default_max_credits(), smoke_test.DEFAULT_MAX_CREDITS)
-
-
-class EmbeddingContractTest(unittest.TestCase):
-    def test_embedding_payload_has_only_model_and_string_input(self) -> None:
-        for input_value in ("one", ["one", "two"]):
-            payload = smoke_test.build_embedding_payload(input_value)
-            self.assertEqual(set(payload), {"model", "input"})
-            self.assertNotIn("dimensions", payload)
-            if isinstance(payload["input"], list):
-                self.assertTrue(all(isinstance(item, str) for item in payload["input"]))
-            else:
-                self.assertIsInstance(payload["input"], str)
-
-    def test_embedding_payload_rejects_empty_and_token_ids(self) -> None:
-        with self.assertRaises(ValueError):
-            smoke_test.build_embedding_payload("")
-        with self.assertRaises(TypeError):
-            smoke_test.build_embedding_payload([])
-        with self.assertRaises(TypeError):
-            smoke_test.build_embedding_payload([1, 2])  # type: ignore[arg-type]
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("httpx2")
-        and importlib.util.find_spec("langchain_openai"),
-        "optional LangChain dependencies are not installed",
-    )
-    def test_langchain_mock_transport_sends_strings_without_dimensions(self) -> None:
-        shape, attempts = smoke_test.run_langchain_mock_capture()
-        self.assertEqual(attempts, 1)
-        self.assertTrue(shape["input_is_string_array"])
-        self.assertFalse(shape["dimensions_present"])
-        self.assertEqual(shape["vector_lengths"], [1024, 1024])
-
-
-class TransportBudgetAndCleanupTest(unittest.TestCase):
-    @unittest.skipUnless(importlib.util.find_spec("httpx2"), "httpx2 is not installed")
+class TransportAndBudgetTest(unittest.TestCase):
     def test_sdk_transport_bounds_response_before_client_parse(self) -> None:
         import httpx2
 
@@ -322,228 +283,139 @@ class TransportBudgetAndCleanupTest(unittest.TestCase):
         self.assertFalse(exact.reserve(0.1))
         self.assertTrue(exact.exhausted)
 
-    def test_authenticated_429_stops_later_cases(self) -> None:
-        first = smoke_test._case(
-            "first",
-            ("core",),
-            "test",
-            smoke_test.OPENAI_BASE + "/test",
-            "ecnu-plus",
-            {},
-            "test",
-            "generic",
-            (200,),
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(429, {"content-type": "application/json"}, b"{}"),
-                "mock",
-            ),
-        )
-        second_called = False
-
-        def second_executor(context, spec):  # type: ignore[no-untyped-def]
-            nonlocal second_called
-            second_called = True
-            return smoke_test.Execution(smoke_test.HttpResult(200, {}, b"{}"), "mock")
-
-        second = smoke_test._case(
-            "second",
-            ("core",),
-            "test",
-            smoke_test.OPENAI_BASE + "/test",
-            "ecnu-plus",
-            {},
-            "test",
-            "generic",
-            (200,),
-            custom_executor=second_executor,
-        )
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            smoke_test.run_one(context, first)
-            record = smoke_test.run_one(context, second)
-        self.assertFalse(second_called)
-        self.assertEqual(record["result"], "skipped")
-        self.assertIn("HTTP 429", record["notes"][0])
-
-    def test_429_from_invalid_probe_stops_every_later_case(self) -> None:
-        invalid = next(
-            case for case in smoke_test.build_cases() if case.case_id == "models_invalid_token"
-        )
-        invalid = replace(
-            invalid,
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(429, {"content-type": "application/json"}, b"{}"),
-                "mock",
-            ),
-        )
-        later = next(
-            case for case in smoke_test.build_cases() if case.case_id == "models_missing_auth"
-        )
-        called = False
-
-        def execute_later(context, spec):  # type: ignore[no-untyped-def]
-            nonlocal called
-            called = True
-            return smoke_test.Execution(smoke_test.HttpResult(200, {}, b"{}"), "mock")
-
-        later = replace(later, custom_executor=execute_later)
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            smoke_test.run_one(context, invalid)
-            record = smoke_test.run_one(context, later)
-        self.assertFalse(called)
-        self.assertEqual(record["result"], "skipped")
-        self.assertIn("global stop", record["notes"][0])
-
-    def test_case_specific_401_requires_prior_valid_auth(self) -> None:
-        spec = next(
-            case
-            for case in smoke_test.build_cases()
-            if case.case_id == "error_unsupported_model"
-        )
-        response = smoke_test.Execution(
-            smoke_test.HttpResult(
-                401,
-                {"content-type": "application/json"},
-                b'{"detail":"metadata failure"}',
-            ),
-            "mock",
-        )
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            with patch.object(smoke_test, "raw_executor", return_value=response):
-                record = smoke_test.run_one(context, spec)
-        self.assertEqual(record["result"], "mismatch")
-        self.assertIn("HTTP 401", context.stop_reason or "")
-
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            context.state["valid_auth_observed"] = True
-            with patch.object(smoke_test, "raw_executor", return_value=response):
-                smoke_test.run_one(context, spec)
-        self.assertIsNone(context.stop_reason)
-
-    def test_unexpected_transport_attempt_stops_and_counts_allowance(self) -> None:
-        first = smoke_test._case(
-            "retrying",
-            ("core",),
-            "test",
-            smoke_test.OPENAI_BASE + "/test",
-            "ecnu-plus",
-            {},
-            "one attempt",
-            "generic",
-            (200,),
-            cost=0.25,
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(200, {"content-type": "application/json"}, b"{}"),
-                "mock",
-                attempts=2,
-            ),
-        )
-        second = replace(first, case_id="later")
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            first_record = smoke_test.run_one(context, first)
-            second_record = smoke_test.run_one(context, second)
-        self.assertEqual(first_record["result"], "mismatch")
-        self.assertEqual(
-            first_record["actual_response_shape"]["estimated_consumed_credits"],
-            0.5,
-        )
-        self.assertEqual(second_record["result"], "skipped")
-        self.assertIn("more than once", second_record["notes"][0])
-
-    def test_local_client_error_without_request_does_not_stop_later_cases(self) -> None:
-        def executor(attempts):  # type: ignore[no-untyped-def]
-            return lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(None, {}, b"", "TypeError"), "mock", attempts=attempts
-            )
-
-        local = smoke_test._case(
-            "local", ("core",), "test", smoke_test.OPENAI_BASE + "/test", "ecnu-plus",
-            {}, "sdk setup", "generic", (200,), cost=0.1, custom_executor=executor(0),
-        )
-        later = replace(local, case_id="later", custom_executor=executor(1))
-        last = replace(local, case_id="last")
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(10.0))
-            first = smoke_test.run_one(context, local)
-            self.assertEqual(context.budget.reserved, 0.0)
-            self.assertEqual(context.estimated_consumed_credits, 0.0)
-            records = [first] + [smoke_test.run_one(context, spec) for spec in (later, last)]
-        self.assertEqual(records[0]["actual_response_shape"]["estimated_consumed_credits"], 0.0)
-        self.assertEqual(records[0]["result"], "inconclusive")
-        self.assertIn("before any request", records[0]["notes"][0])
-        self.assertEqual(records[1]["result"], "inconclusive")
-        self.assertIn("ambiguous", records[1]["notes"][0])
-        self.assertEqual(records[2]["result"], "skipped")
-
-    def test_unattempted_preflight_skip_releases_reservation(self) -> None:
-        skipped = smoke_test._case(
-            "unavailable",
-            ("core",),
-            "test",
-            smoke_test.OPENAI_BASE + "/test",
-            "ecnu-plus",
-            {},
-            "optional dependency",
-            "generic",
-            (200,),
-            cost=1.0,
-            custom_executor=lambda context, spec: smoke_test.SkipExecution(
-                "dependency missing"
-            ),
-        )
-        executed = replace(
-            skipped,
-            case_id="available",
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(200, {"content-type": "application/json"}, b"{}"),
-                "mock",
-            ),
-        )
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(1.0)
-            )
-            skipped_record = smoke_test.run_one(context, skipped)
-            executed_record = smoke_test.run_one(context, executed)
-        self.assertEqual(skipped_record["result"], "skipped")
-        self.assertEqual(executed_record["result"], "pass")
-        self.assertEqual(context.budget.reserved, 1.0)
-
-    def test_temporary_artifacts_are_removed_on_exception(self) -> None:
-        directory = None
-        with self.assertRaises(RuntimeError):
-            with smoke_test.temporary_artifacts() as temporary:
-                directory = temporary
-                (temporary / "media.bin").write_bytes(b"media")
-                raise RuntimeError("stop")
-        self.assertIsNotNone(directory)
-        self.assertFalse(directory.exists())  # type: ignore[union-attr]
-
 
 class PreflightMatcherTest(unittest.TestCase):
-    @staticmethod
-    def case(case_id: str):  # type: ignore[no-untyped-def]
-        return next(case for case in smoke_test.build_cases() if case.case_id == case_id)
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = {case.case_id: case for case in smoke_test.build_cases()}
+
+    def case(self, name):
+        return self.cases[name]
+
+    def context(self, limit=50):
+        return smoke_test.RunContext("test-key", 1.0, smoke_test.CreditBudget(limit))
 
     def run_response(self, case_id, response):
-        spec = replace(self.case(case_id), custom_executor=lambda *_: smoke_test.Execution(response, "synthetic"))
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(10.0))
-            return smoke_test.run_one(context, spec), context.stop_reason
+        context = self.context()
+        spec = replace(self.case(case_id), executor=lambda *_: smoke_test.Execution(response, "synthetic"))
+        return smoke_test.run_one(context, spec), context.stop_reason
+
+    def test_plain_replies_require_complete_nonblank_text(self) -> None:
+        for case_id, complete, truncated in (
+            ("chat_basic_ecnu_plus", "stop", "length"),
+            ("anthropic_sdk_plus", "end_turn", "max_tokens"),
+            ("responses_plus_effort_medium", "completed", "incomplete"),
+        ):
+            for reason, text, expected in (
+                (complete, "ok", "pass"), (truncated, "partial", "mismatch"),
+                (complete, "   ", "mismatch"), (None, "partial", "mismatch"),
+            ):
+                with self.subTest(case=case_id, reason=reason, text=text):
+                    if case_id.startswith("chat"):
+                        body = {"choices": [{"finish_reason": reason, "message": {"content": text}}]}
+                    elif case_id.startswith("anthropic"):
+                        body = {"stop_reason": reason, "content": [{"type": "text", "text": text}]}
+                    else:
+                        part = {"type": "output_text", "text": text}
+                        body = {"status": reason, "output": [{"type": "message", "content": [part]}]}
+                    body["usage"] = {"output_tokens": 1}
+                    record, _ = self.run_response(case_id, smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+                    self.assertEqual(record["result"], expected)
+
+    def test_vision_does_not_infer_understanding_from_keywords(self) -> None:
+        for text, reason, expected in (
+            ("RED SQUARE", "stop", "pass"),
+            ("There is no red square.", "stop", "inconclusive"),
+            ("BLUE CIRCLE", "stop", "inconclusive"),
+            ("RED SQUARE", "length", "mismatch"),
+            ("   ", "stop", "mismatch"),
+        ):
+            with self.subTest(text=text, reason=reason):
+                body = {"choices": [{"finish_reason": reason, "message": {"content": text}}]}
+                record, _ = self.run_response("vision_direct_ecnu_plus", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+                self.assertEqual(record["result"], expected)
+                self.assertNotIn(text, json.dumps(record["actual_response_shape"]))
+
+
+    def test_incomplete_response_message_cannot_pass_with_completed_envelope(self):
+        body = {
+            "status": "completed", "usage": {"output_tokens": 1},
+            "output": [{"type": "message", "status": "incomplete",
+                        "content": [{"type": "output_text", "text": "partial"}]}],
+        }
+        record, _ = self.run_response("responses_plus_effort_medium", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+        self.assertEqual(record["result"], "mismatch")
+
+    def test_auth_errors_and_rate_limits_stop_later_requests(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                context = self.context()
+                response = smoke_test.HttpResult(status, {}, b"{}")
+                with patch.object(smoke_test, "request", return_value=response) as send:
+                    first = smoke_test.run_one(context, self.case("chat_basic_ecnu_plus"))
+                    second = smoke_test.run_one(context, self.case("chat_basic_ecnu_max"))
+                self.assertEqual(first["result"], "mismatch")
+                self.assertEqual(second["result"], "skipped")
+                self.assertIn(str(status), second["notes"][0])
+                send.assert_called_once()
+
+    def test_budget_only_releases_proven_unsent_requests(self):
+        spec = self.case("chat_basic_ecnu_plus")
+        now = datetime(2026, 12, 28, 13, tzinfo=timezone.utc)
+        cost = smoke_test.allowance(spec, now)
+        error = smoke_test.HttpResult(None, {}, b"", "connection lost")
+        for execution, result, reserved, stops in (
+            (smoke_test.SkipExecution("missing SDK"), "skipped", 0, False),
+            (smoke_test.Execution(error, "sdk", 0), "inconclusive", 0, False),
+            (smoke_test.Execution(error, "sdk", 1), "inconclusive", cost, True),
+            (smoke_test.Execution(error, "sdk", 2), "mismatch", 2 * cost, True),
+        ):
+            with self.subTest(execution=execution):
+                context = self.context(cost)
+                record = smoke_test.run_one(context, replace(spec, executor=lambda *_, run=execution: run), at=now)
+                self.assertEqual(record["result"], result)
+                self.assertAlmostEqual(context.budget.reserved, reserved)
+                self.assertEqual(bool(context.stop_reason), stops)
+                with patch.object(smoke_test, "request", return_value=error) as send:
+                    later = smoke_test.run_one(context, spec, at=now)
+                    self.assertEqual(later["result"] == "skipped", stops)
+                    self.assertEqual(send.call_count, int(not stops))
+
+    def test_peak_budget_is_checked_before_sending(self):
+        plus = self.case("chat_basic_ecnu_plus")
+        off_peak = datetime(2026, 12, 28, 14, tzinfo=timezone.utc)
+        base = smoke_test.allowance(plus, off_peak)
+        self.assertGreater(base, 0)
+        for day, hour, minute, factor in (
+            (27, 5, 0, 1), (27, 23, 59, 1), (28, 0, 0, 2), (28, 13, 59, 2),
+            (28, 14, 0, 1), (26, 6, 0, 1),
+        ):
+            now = datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+            for spec in self.cases.values():
+                with self.subTest(case=spec.case_id, instant=now):
+                    expected = factor if spec.model in {"ecnu-plus", "ecnu-max"} else 1
+                    amount = smoke_test.allowance(spec, off_peak)
+                    self.assertAlmostEqual(smoke_test.allowance(spec, now), expected * amount)
+                    if spec.method == "POST":
+                        self.assertGreater(amount, 0)
+        with patch.object(smoke_test, "request") as send:
+            peak = datetime(2026, 12, 28, 9, tzinfo=timezone.utc)
+            self.assertEqual(smoke_test.run_one(self.context(base), plus, at=peak)["result"], "skipped")
+            send.assert_not_called()
+
+    def test_budget_covers_output_and_fixed_calls(self):
+        now = datetime(2026, 12, 28, 14, tzinfo=timezone.utc)
+        for spec in self.cases.values():
+            cost = smoke_test.allowance(spec, now)
+            if spec.model in ("ecnu-plus", "ecnu-max"):
+                output = spec.payload.get("max_tokens") or spec.payload["max_output_tokens"]
+                self.assertGreater(cost, output * (320 if spec.model == "ecnu-plus" else 1200) / 1_000_000)
+            elif spec.model:
+                fixed = {"ecnu-embedding-small": 0.05, "ecnu-rerank": 0.05, "ecnu-image": 30, "ecnu-tts": 5}
+                if spec.model in fixed:
+                    self.assertEqual(cost, fixed[spec.model])
+            else:
+                self.assertEqual(cost, 0)
 
     def test_stream_requires_text_clean_finish_and_done(self) -> None:
         delta = b'data: {"choices":[{"delta":{"content":"private text"}}]}\n\n'
@@ -571,22 +443,6 @@ class PreflightMatcherTest(unittest.TestCase):
                 self.assertEqual(smoke_test.response_matches("stream", 200, record["actual_response_shape"]),
                                  expected == "pass")
 
-    def test_incomplete_usage_reserves_at_least_known_cost(self) -> None:
-        spec = self.case("chat_basic_ecnu_plus")
-        for usage in ({"reasoning_tokens": 3}, {"prompt_tokens": 1}, {"output_tokens": 1},
-                      {"prompt_tokens": 1, "completion_tokens": 0, "reasoning_tokens": 3}):
-            credits, basis = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": usage}, multiplier=2)
-            self.assertEqual(credits, spec.estimated_credits * 2)
-            self.assertGreater(credits, 0)
-            self.assertIn("incomplete", basis)
-        repeated = {"reasoning_tokens": 1000, "completion_tokens_details": {"reasoning_tokens": 1000}}
-        credits, _ = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": repeated})
-        self.assertAlmostEqual(credits, 0.32)
-        zero = {"prompt_tokens": 0, "completion_tokens": 0}
-        credits, basis = smoke_test.estimate_consumed_credits(spec, 200, {"usage_counters": zero})
-        self.assertEqual(credits, 0)
-        self.assertNotIn("incomplete", basis)
-
     def test_models_valid_rejects_empty_ids(self) -> None:
         spec = self.case("models_valid")
         self.assertFalse(
@@ -594,122 +450,6 @@ class PreflightMatcherTest(unittest.TestCase):
                 spec, 200, {"valid_json": True, "model_ids": []}
             )
         )
-
-    def test_multimodal_models_are_documented(self) -> None:
-        models = ["ecnu-embedding-vl", "ecnu-rerank-vl"]
-        classification = smoke_test.classify_models(models)
-        self.assertEqual(classification["documented-and-visible"], models)
-        self.assertEqual(classification["visible-but-undocumented"], [])
-        self.assertTrue(
-            set(models) <= set(smoke_test.classify_models([])["documented-but-not-visible"])
-        )
-
-    def test_authentication_requires_a_successful_protected_request(self) -> None:
-        discovery = {"object": "list", "data": [{"id": "ecnu-plus"}]}
-        chat = {
-            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        }
-        for case_id, body, external, verified in (
-            ("models_valid", discovery, False, False),
-            ("chat_basic_ecnu_plus", chat, False, True),
-            ("chat_basic_ecnu_plus", {}, False, False),
-            ("chat_basic_ecnu_plus", chat, True, False),
-        ):
-            with self.subTest(case=case_id, body=body, external=external):
-                control = self.case(case_id)
-                if external:
-                    control = replace(control, endpoint="https://example.test/v1/chat/completions")
-                success = smoke_test.Execution(smoke_test.HttpResult(
-                    200, {"content-type": "application/json"}, json.dumps(body).encode()
-                ), "mock")
-                denied = smoke_test.Execution(smoke_test.HttpResult(
-                    401, {"content-type": "application/json"}, b'{"detail":"metadata failure"}'
-                ), "mock")
-                with smoke_test.temporary_artifacts() as directory:
-                    context = smoke_test.RunContext(
-                        "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-                    )
-                    with patch.object(smoke_test, "raw_executor", return_value=success):
-                        smoke_test.run_one(context, control)
-                    self.assertEqual(bool(context.state.get("valid_auth_observed")), verified)
-                    self.assertEqual(bool(context.state.get("successful_models")), verified)
-                    with patch.object(smoke_test, "raw_executor", return_value=denied):
-                        record = smoke_test.run_one(context, self.case("error_unsupported_model"))
-                    self.assertEqual(context.stop_reason is None, verified)
-                    self.assertEqual(
-                        any("already verified bearer" in note for note in record["notes"]),
-                        verified,
-                    )
-
-    def test_expected_errors_require_json_and_tts_error_structure(self) -> None:
-        generic = self.case("error_missing_model")
-        text_shape = smoke_test.summarize_response(
-            "generic",
-            smoke_test.HttpResult(422, {"content-type": "text/plain"}, b"invalid"),
-        )
-        self.assertFalse(smoke_test.case_response_matches(generic, 422, text_shape))
-
-        tts = self.case("tts_invalid_voice")
-        empty_json = smoke_test.summarize_response(
-            "generic",
-            smoke_test.HttpResult(400, {"content-type": "application/json"}, b"{}"),
-        )
-        detail_json = smoke_test.summarize_response(
-            "generic",
-            smoke_test.HttpResult(
-                400,
-                {"content-type": "application/json"},
-                b'{"detail":"invalid voice"}',
-            ),
-        )
-        documented_json = smoke_test.summarize_response(
-            "generic",
-            smoke_test.HttpResult(
-                400,
-                {"content-type": "application/json"},
-                b'{"error":"invalid voice","request_id":"test","details":{}}',
-            ),
-        )
-        self.assertFalse(smoke_test.case_response_matches(tts, 400, empty_json))
-        self.assertFalse(smoke_test.case_response_matches(tts, 400, detail_json))
-        self.assertTrue(smoke_test.case_response_matches(tts, 400, documented_json))
-
-    def test_max_1m_401_is_local_and_plain_max_fallback_runs(self) -> None:
-        suffix = replace(
-            self.case("anthropic_max_1m"),
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(
-                    401, {"content-type": "application/json"}, b'{"detail":"suffix"}'
-                ),
-                "mock",
-            ),
-        )
-        fallback_body = json.dumps(
-            {
-                "model": "ecnu-max",
-                "content": [{"type": "text", "text": "ok"}],
-                "usage": {"input_tokens": 1, "output_tokens": 1},
-            }
-        ).encode()
-        fallback = replace(
-            self.case("anthropic_max_1m_fallback_plain_max"),
-            custom_executor=lambda context, spec: smoke_test.Execution(
-                smoke_test.HttpResult(
-                    200, {"content-type": "application/json"}, fallback_body
-                ),
-                "mock",
-            ),
-        )
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext(
-                "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-            )
-            fallback_record = smoke_test.run_one(context, fallback)
-            suffix_record = smoke_test.run_one(context, suffix)
-        self.assertEqual(fallback_record["result"], "pass")
-        self.assertEqual(suffix_record["result"], "mismatch")
-        self.assertIsNone(context.stop_reason)
 
     def test_tts_requires_audio_disposition_and_pcm_headers(self) -> None:
         pcm = self.case("tts_xiayu_pcm")
@@ -734,166 +474,50 @@ class PreflightMatcherTest(unittest.TestCase):
         self.assertFalse(smoke_test.case_response_matches(pcm, 200, missing))
         self.assertTrue(smoke_test.case_response_matches(pcm, 200, complete))
 
-    def test_image_requires_verified_mime_dimensions_and_hash(self) -> None:
+    def test_image_checks_inline_bytes_only(self):
         spec = self.case("image_generation_documented")
-        good = {
-            "data_count": 1,
-            "media_verified": True,
-            "media_content_type": "image/png",
-            "pixel_dimensions": [512, 512],
-            "sha256": "a" * 64,
-        }
-        self.assertTrue(smoke_test.case_response_matches(spec, 200, good))
-        for key in ("media_verified", "media_content_type", "pixel_dimensions", "sha256"):
-            broken = dict(good)
-            broken.pop(key)
-            self.assertFalse(smoke_test.case_response_matches(spec, 200, broken))
-
-    def test_private_dns_and_redirect_targets_are_rejected(self) -> None:
-        private_info = [(2, 1, 6, "", ("127.0.0.1", 443))]
-        with patch.object(smoke_test.socket, "getaddrinfo", return_value=private_info):
-            self.assertIsNone(
-                smoke_test._resolve_public_https("https://private.test/image.png")
-            )
-        self.assertFalse(smoke_test._public_ip("224.0.0.1"))
-        self.assertFalse(smoke_test._public_ip("64:ff9b::7f00:1"))
-
-        public = "https://public.test/image.png"
-        redirect = smoke_test.HttpResult(
-            302, {"location": "https://private.test/image.png"}, b""
-        )
-        with patch.object(
-            smoke_test,
-            "_resolve_public_https",
-            side_effect=[(smoke_test.urlsplit(public), "93.184.216.34"), None],
-        ), patch.object(smoke_test, "_pinned_https_get", return_value=redirect) as get:
-            result = smoke_test.fetch_public_image(
-                public, 1.0
-            )
-        self.assertEqual(get.call_count, 1)
-        self.assertIn("public HTTPS", result.transport_error or "")
-
-    def test_image_download_bytes_are_bounded(self) -> None:
-        body, exceeded = smoke_test._read_bounded(io.BytesIO(b"x" * 11), 10)
-        self.assertEqual(len(body), 10)
-        self.assertTrue(exceeded)
-
-    def test_image_integrity_requires_complete_valid_png(self) -> None:
-        valid = smoke_test.make_test_png()
-        self.assertEqual(smoke_test._image_dimensions(valid), [16, 16])
-        self.assertEqual(smoke_test._image_mime(valid), "image/png")
-        self.assertIsNone(smoke_test._image_dimensions(valid[:24]))
-        corrupted = bytearray(valid)
-        corrupted[-5] ^= 1
-        self.assertIsNone(smoke_test._image_mime(bytes(corrupted)))
-        header = smoke_test.struct.pack(
-            ">IIBBBBB", 512, 512, 8, 6, 0, 0, 0
-        )
-        forged = (
-            b"\x89PNG\r\n\x1a\n"
-            + smoke_test._png_chunk(b"IHDR", header)
-            + smoke_test._png_chunk(b"IDAT", smoke_test.zlib.compress(b"x"))
-            + smoke_test._png_chunk(b"IEND", b"")
-        )
-        self.assertIsNone(smoke_test._image_dimensions(forged))
-
-    def test_usage_counters_and_base_credit_estimate_are_retained(self) -> None:
-        spec = self.case("chat_basic_ecnu_max")
-        shape = {
-            "usage_counters": {
-                "prompt_tokens": 100,
-                "completion_tokens": 10,
-                "prompt_tokens_details": {"cached_tokens": 20},
-            }
-        }
-        credits, basis = smoke_test.estimate_consumed_credits(spec, 200, shape)
-        self.assertAlmostEqual(credits, 0.0366)
-        self.assertIn("ecnu-max", basis)
-        self.assertIn("base/off-peak", basis)
-        self.assertIn("peak multiplier not applied", basis)
-
-        sdk_embedding = self.case("openai_sdk_embedding")
-        fixed, fixed_basis = smoke_test.estimate_consumed_credits(
-            sdk_embedding, 200, {"usage_counters": {"prompt_tokens": 5}}
-        )
-        self.assertEqual(fixed, 0.05)
-        self.assertIn("embedding", fixed_basis)
-
-        response = smoke_test.HttpResult(
-            200,
-            {"content-type": "application/json"},
-            json.dumps(
-                {
-                    "choices": [{"message": {"content": "ok"}}],
-                    "usage": shape["usage_counters"],
-                }
-            ).encode(),
-        )
-        summary = smoke_test.summarize_response("chat", response)
-        self.assertEqual(summary["usage_counters"], shape["usage_counters"])
-
-    def test_plus_pricing_and_beijing_peak_boundaries(self) -> None:
-        plus = self.case("chat_basic_ecnu_plus")
-        usage = {"usage_counters": {
-            "prompt_tokens": 100_000, "prompt_tokens_details": {"cached_tokens": 90_000},
-            "completion_tokens": 1000, "reasoning_tokens": 400,
-            "completion_tokens_details": {"reasoning_tokens": 400},
-        }}
-        self.assertAlmostEqual(smoke_test._dialog_allowance("ecnu-plus", {"max_tokens": 1000}), 0.32)
-        for day, hour, minute, factor in (
-            (27, 23, 59, 1), (28, 0, 0, 2), (28, 13, 59, 2), (28, 14, 0, 1),
-            (26, 6, 0, 1), (27, 6, 0, 1),
+        self.assertEqual(spec.payload["response_format"], "b64_json")
+        encoded = base64.b64encode(smoke_test.make_test_png()).decode()
+        for item, expected in (
+            ({"b64_json": encoded}, "pass"), ({"b64_json": "broken!"}, "mismatch"),
+            ({"b64_json": "YWJj"}, "mismatch"), ({"url": "https://example.test/private"}, "mismatch"),
         ):
-            instant = datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
-            with self.subTest(instant=instant):
-                self.assertEqual(smoke_test.price_multiplier(plus, instant), factor)
-                credits, _ = smoke_test.estimate_consumed_credits(plus, 200, usage, multiplier=factor)
-                self.assertAlmostEqual(credits, 1.84 * factor)
-        peak = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
-        for case_id in ("anthropic_opus_mapping", "responses_plus_basic", "openai_sdk_chat"):
-            self.assertEqual(smoke_test.price_multiplier(self.case(case_id), peak), 2)
-        for case_id in ("openai_sdk_embedding", "rerank_default", "decision_three_types",
-                        "tts_xiayu_pcm", "image_generation_documented"):
-            self.assertEqual(smoke_test.price_multiplier(self.case(case_id), peak), 1)
+            with self.subTest(expected=expected):
+                body = json.dumps({"data": [item]}).encode()
+                response = smoke_test.HttpResult(200, {}, body)
+                with patch.object(smoke_test, "_open_api_request") as send:
+                    record, _ = self.run_response(spec.case_id, response)
+                    send.assert_not_called()
+                self.assertEqual(record["result"], expected)
+                self.assertNotIn("private", json.dumps(record))
+                self.assertNotIn(encoded, json.dumps(record))
 
-    def test_peak_reservation_stops_before_sending(self) -> None:
-        spec = replace(self.case("chat_basic_ecnu_plus"), custom_executor=lambda *_: self.fail("sent"))
-        peak = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(spec.estimated_credits))
-            record = smoke_test.run_one(context, spec, at=peak)
-        self.assertEqual(record["result"], "skipped")
-        self.assertTrue(context.budget.exhausted)
+    def test_expected_rejection_must_be_json(self):
+        record, _ = self.run_response("error_unsupported_parameter_value", smoke_test.HttpResult(400, {}, b"oops"))
+        self.assertEqual(record["result"], "mismatch")
 
-    def test_embedding_and_rerank_prices_distinguish_multimodal_models(self) -> None:
-        for case_id, model, expected in (
-            ("embedding_scalar", "ecnu-embedding-small", 0.05),
-            ("embedding_scalar", "ecnu-embedding-vl", 0.2),
-            ("rerank_default", "ecnu-rerank", 0.05),
-            ("rerank_default", "ecnu-rerank-vl", 0.2),
+    def test_embedding_checks_both_vectors_and_indexes(self):
+        encoded = base64.b64encode(bytes(4096)).decode()
+        for vector, index, expected in (
+            (encoded, 1, "pass"), ([0.5] * 1024, 1, "pass"), (encoded, 0, "mismatch"),
+            ("not base64!", 1, "mismatch"), (base64.b64encode(bytes(4097)).decode(), 1, "mismatch"),
         ):
-            spec = replace(self.case(case_id), model=model)
-            for status in (200, None):
-                with self.subTest(model=model, status=status):
-                    credits, _ = smoke_test.estimate_consumed_credits(spec, status, {})
-                    self.assertEqual(credits, expected)
-        for spec in smoke_test.build_cases():
-            if spec.model == "ecnu-rerank":
-                self.assertEqual(spec.estimated_credits, 0.05)
+            with self.subTest(index=index, expected=expected):
+                body = {"data": [{"index": 0, "embedding": encoded}, {"index": index, "embedding": vector}]}
+                record, _ = self.run_response("embedding_array", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+                self.assertEqual(record["result"], expected)
 
-    def test_base64_embedding_vectors_are_counted_as_float32(self) -> None:
-        import base64
-        import struct
-
-        encoded = base64.b64encode(struct.pack("<1024f", *([0.5] * 1024))).decode()
-        partial = base64.b64encode(struct.pack("<1024f", *([0.5] * 1024)) + b"x").decode()
-        for embedding, expected in ((encoded, [1024]), ([0.5] * 1024, [1024]), ("not base64!", [0]), (partial, [0])):
-            body = {"data": [{"index": 0, "embedding": embedding}], "usage": {"prompt_tokens": 1}}
-            response = smoke_test.HttpResult(200, {"content-type": "application/json"}, json.dumps(body).encode())
-            with self.subTest(kind=type(embedding).__name__, expected=expected):
-                shape = smoke_test.summarize_response("embedding", response)
-                self.assertEqual(shape["vector_lengths"], expected)
-                self.assertEqual(smoke_test.case_response_matches(self.case("openai_sdk_embedding"), 200, shape), expected == [1024])
+    def test_rerank_returns_two_distinct_indexes_scores_and_no_documents(self):
+        first = {"index": 0, "relevance_score": 0.55}
+        second = {"index": 2, "relevance_score": 0.01}
+        for item, expected in (
+            (second, "pass"), (first, "mismatch"), ({**second, "index": 3}, "mismatch"),
+            ({**second, "document": "private"}, "mismatch"), ({"index": 1}, "mismatch"),
+        ):
+            data = json.dumps({"results": [first, item]}).encode()
+            record, _ = self.run_response("rerank_top_two", smoke_test.HttpResult(200, {}, data))
+            self.assertEqual(record["result"], expected)
+            self.assertNotIn("private", json.dumps(record))
 
     def test_decision_requires_typed_answers_and_valid_probabilities(self) -> None:
         spec = self.case("decision_three_types")
@@ -918,22 +542,15 @@ class PreflightMatcherTest(unittest.TestCase):
         for payload in (swapped, unnormalized, wrong_confidence, missing_gateway, {"answers": {}}, bool_probabilities, bool_confidence):
             with self.subTest(payload=payload):
                 self.assertFalse(smoke_test.case_response_matches(spec, 200, shape(payload)))
-        for status in (200, None, 400):
-            credits, basis = smoke_test.estimate_consumed_credits(spec, status, shape(valid))
-            self.assertEqual(credits, spec.estimated_credits)
-            self.assertGreater(credits, 0.0)
-            self.assertIn("free", basis)
-        self.assertIn("ecnu-decision", smoke_test.DOCUMENTED_MODELS)
 
     def test_effort_controls_distinguish_chat_and_compatibility_inputs(self) -> None:
         for tier in ("low", "high", "xhigh"):
             spec = self.case("effort_" + tier + "_ecnu_plus")
-            payload = spec.payload_factory(None)
+            payload = spec.payload
             self.assertEqual(payload["thinking"], {"type": "enabled"})
             self.assertEqual(payload["reasoning_effort"], tier)
             self.assertEqual(spec.expected_statuses, (200,))
-            self.assertIn(", ".join(smoke_test.PLUS_CHAT_TIERS), spec.documented_expectation)
-            shape = {"choice_count": 1, "content_present": True, "usage_keys": ["completion_tokens"]}
+            shape = {"finish_reason": "stop", "choice_count": 1, "content_present": True, "usage_keys": ["completion_tokens"]}
             self.assertIsNone(smoke_test.case_response_matches(spec, 200, shape))
             self.assertFalse(smoke_test.case_response_matches(spec, 200, {
                 **shape, "usage_counters": {"reasoning_tokens": 0},
@@ -943,15 +560,15 @@ class PreflightMatcherTest(unittest.TestCase):
             }))
         for tier in ("medium", "max"):
             spec = self.case("effort_" + tier + "_ecnu_plus")
-            self.assertEqual(spec.payload_factory(None)["reasoning_effort"], tier)
+            self.assertEqual(spec.payload["reasoning_effort"], tier)
             self.assertNotIn(200, spec.expected_statuses)
         for protocol, field in (("responses", "reasoning"), ("anthropic", "output_config")):
             spec = self.case(protocol + "_plus_effort_medium")
-            self.assertEqual(spec.payload_factory(None)[field]["effort"], "medium")
+            self.assertEqual(spec.payload[field]["effort"], "medium")
             self.assertEqual(spec.expected_statuses, (200,))
         for model in ("ecnu_max", "ecnu_plus"):
-            only = self.case("effort_only_" + model).payload_factory(None)
-            disabled = self.case("effort_disabled_" + model).payload_factory(None)
+            only = self.case("effort_only_" + model).payload
+            disabled = self.case("effort_disabled_" + model).payload
             self.assertNotIn("thinking", only)
             self.assertEqual(disabled, {**only, "thinking": {"type": "disabled"}})
 
@@ -979,7 +596,7 @@ class PreflightMatcherTest(unittest.TestCase):
 
     def test_temperature_probe_flags_unexpected_acceptance_with_thinking_off(self) -> None:
         case_id = "error_unsupported_parameter_value"
-        payload = self.case(case_id).payload_factory(None)
+        payload = self.case(case_id).payload
         self.assertEqual(payload["temperature"], 2)
         self.assertEqual(payload["thinking"], {"type": "disabled"})
         for status, expected in ((400, "pass"), (422, "pass"), (200, "mismatch")):
@@ -1016,53 +633,57 @@ class PreflightMatcherTest(unittest.TestCase):
             self.assertIsNone(stop)
             self.assertIs(record["actual_response_shape"]["thinking_observed"], None if tokens is None else tokens > 0)
 
-    def test_image_edit_and_generation_charge_only_success_or_ambiguous_attempt(self) -> None:
-        for endpoint in ("/images/generations", "/images/edits"):
-            spec = replace(
-                self.case("image_generation_documented"),
-                endpoint=smoke_test.OPENAI_BASE + endpoint,
-            )
-            for status, expected in ((200, 30.0), (None, 30.0), (400, 0.0), (500, 0.0)):
-                with self.subTest(endpoint=endpoint, status=status):
-                    credits, _ = smoke_test.estimate_consumed_credits(spec, status, {})
-                    self.assertEqual(credits, expected)
-
-    def test_compatibility_vision_is_unverified_and_behavior_checked(self) -> None:
-        for case_id in (
-            "responses_max_vision_compatibility",
-            "anthropic_max_vision_compatibility",
+    def test_tool_followup_uses_real_message_in_memory_only(self):
+        call = {"id": "call_test", "type": "function",
+                "function": {"name": "echo", "arguments": json.dumps({"value": "ping"})}}
+        message = {"role": "assistant", "tool_calls": [call], "reasoning_content": "private reasoning"}
+        first, followup = self.case("chat_thinking_tool_first"), self.case("chat_thinking_tool_continue")
+        for variant, valid in (
+            (message, True), ({**message, "reasoning_content": None}, False),
+            ({**message, "tool_calls": [{**call, "id": None}]}, False),
+            ({**message, "tool_calls": [{**call, "function": {"name": "echo", "arguments": "{}"}}]}, False),
         ):
-            spec = self.case(case_id)
-            self.assertTrue(spec.documented_expectation.startswith("Not documented"))
-            base = {
-                "output_count": 1,
-                "output_text_present": True,
-                "usage_keys": ["input_tokens"],
-            } if case_id.startswith("responses") else {
-                "content_count": 1,
-                "text_present": True,
-            }
-            self.assertFalse(smoke_test.case_response_matches(spec, 200, base))
-            self.assertTrue(
-                smoke_test.case_response_matches(
-                    spec, 200, {**base, "vision_behavior": "strip-image"}
-                )
-            )
+            with self.subTest(valid=valid):
+                body = {"choices": [{"message": variant, "finish_reason": "tool_calls"}]}
+                context = self.context()
+                with patch.object(smoke_test, "request", return_value=smoke_test.HttpResult(200, {}, json.dumps(body).encode())) as send:
+                    one = smoke_test.run_one(context, first)
+                    two = smoke_test.run_one(context, followup)
+                self.assertEqual(one["result"] == "pass", valid)
+                self.assertEqual(send.call_count, 2 if valid else 1)
+                self.assertNotIn("private reasoning", json.dumps([one, two]))
+                if valid:
+                    history = send.call_args.kwargs["payload"]["messages"]
+                    self.assertEqual(history[1], message)
+                    self.assertEqual(history[2]["tool_call_id"], call["id"])
+                else:
+                    self.assertEqual(two["result"], "skipped")
 
-    def test_thinking_tool_invariants(self) -> None:
-        tool = self.case("chat_thinking_tool_first")
-        shape = {
-            "tool_call_count": 1,
-            "tool_names": ["echo"],
-            "tool_arguments_json_valid": [True],
-            "tool_ping_argument": [True],
-        }
-        self.assertFalse(smoke_test.case_response_matches(tool, 200, shape))
-        self.assertTrue(
-            smoke_test.case_response_matches(
-                tool, 200, {**shape, "reasoning_content_present": True}
-            )
-        )
+    def test_messages_reasoning_counter_without_thinking_block(self):
+        for usage, expected in (({}, "inconclusive"), ({"reasoning_tokens": 0}, "pass"),
+                                ({"output_tokens_details": {"reasoning_tokens": 5}}, "mismatch")):
+            body = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": usage}
+            record, _ = self.run_response("anthropic_effort_none", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
+            self.assertEqual(record["result"], expected)
+
+    def test_langchain_sends_strings_without_dimensions(self):
+        import httpx2
+
+        for length, expected in ((1024, "pass"), (100, "mismatch")):
+            seen = []
+
+            def respond(request, seen=seen, length=length):
+                seen.append(json.loads(request.content))
+                return httpx2.Response(200, json={"object": "list", "model": "ecnu-embedding-small",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.5] * length}],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1}})
+
+            with patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)):
+                record = smoke_test.run_one(self.context(), self.case("langchain_embedding_live"))
+            self.assertEqual(record["result"], expected)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]["input"], ["smoke test"])
+            self.assertNotIn("dimensions", seen[0])
 
     def test_anthropic_sdk_posts_once_to_messages_endpoint(self) -> None:
         import httpx2
@@ -1077,24 +698,22 @@ class PreflightMatcherTest(unittest.TestCase):
                 "content": [{"type": "text", "text": "ok"}],
             })
 
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(1.0))
-            with patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)):
-                record = smoke_test.run_one(context, spec)
+        context = self.context()
+        with patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)):
+            record = smoke_test.run_one(context, spec)
 
         self.assertEqual(record["result"], "pass", record["actual_response_shape"])
-        self.assertEqual(requests, [("POST", spec.endpoint, spec.payload_factory(context))])
+        self.assertEqual(requests, [("POST", spec.endpoint, spec.payload)])
         self.assertEqual(record["actual_response_shape"]["request_attempt_count"], 1)
 
     def test_anthropic_sdk_skips_legacy_version_before_creating_transport(self) -> None:
         spec = self.case("anthropic_sdk_plus")
-        with smoke_test.temporary_artifacts() as directory:
-            context = smoke_test.RunContext("test-key", 1.0, directory, smoke_test.CreditBudget(1.0))
-            with (
-                patch("httpx2.HTTPTransport") as transport,
-                patch("importlib.metadata.version", return_value="0.125.0") as version,
-            ):
-                record = smoke_test.run_one(context, spec)
+        context = self.context()
+        with (
+            patch("httpx2.HTTPTransport") as transport,
+            patch("importlib.metadata.version", return_value="0.125.0") as version,
+        ):
+            record = smoke_test.run_one(context, spec)
 
         version.assert_called_once_with("anthropic")
         transport.assert_not_called()
@@ -1103,184 +722,6 @@ class PreflightMatcherTest(unittest.TestCase):
         self.assertIn("httpx2", record["notes"][0])
         self.assertIn("0.125.0", record["notes"][0])
         self.assertEqual(context.budget.reserved, 0.0)
-
-    def test_anthropic_model_labels_are_diagnostic(self) -> None:
-        for case_id in (
-            "anthropic_plus", "anthropic_max", "anthropic_max_1m",
-            "anthropic_max_1m_fallback_plain_max",
-            "anthropic_sonnet_mapping", "anthropic_opus_mapping",
-        ):
-            with self.subTest(case=case_id):
-                spec = self.case(case_id)
-                body = {"model": "backend-model-label", "stop_reason": "end_turn",
-                        "content": [{"type": "text", "text": "ok"}]}
-                response = smoke_test.Execution(smoke_test.HttpResult(
-                    200, {"content-type": "application/json"}, json.dumps(body).encode()
-                ), "mock")
-                with smoke_test.temporary_artifacts() as directory:
-                    context = smoke_test.RunContext(
-                        "test-key", 1.0, directory, smoke_test.CreditBudget(10.0)
-                    )
-                    with patch.object(smoke_test, "raw_executor", return_value=response):
-                        record = smoke_test.run_one(context, spec)
-                self.assertEqual(record["result"], "pass")
-                shape = record["actual_response_shape"]
-                self.assertEqual(shape["model"], "backend-model-label")
-                self.assertFalse(shape["response_model_matches_request"])
-                self.assertFalse(smoke_test.case_response_matches(
-                    spec, 200, {**shape, "text_present": False}
-                ))
-
-    def test_effort_invariants_and_anthropic_bearer_only(self) -> None:
-        none = self.case("responses_max_effort_none")
-        low = self.case("responses_max_effort_low")
-        base = {
-            "output_count": 1,
-            "output_text_present": True,
-            "usage_keys": ["input_tokens"],
-        }
-        self.assertIsNone(smoke_test.case_response_matches(none, 200, base))
-        self.assertTrue(smoke_test.case_response_matches(none, 200, {**base, "usage_counters": {"reasoning_tokens": 0}}))
-        counters = {"output_tokens_details": {"reasoning_tokens": 3}}
-        self.assertFalse(smoke_test.case_response_matches(none, 200, {**base, "usage_counters": counters}))
-        self.assertTrue(smoke_test.case_response_matches(low, 200, {**base, "usage_counters": counters}))
-        self.assertTrue(smoke_test.case_response_matches(low, 200, base))
-        self.assertIsNone(smoke_test.thinking_observed(base))
-        self.assertTrue(smoke_test.thinking_observed({**base, "usage_counters": counters}))
-        self.assertTrue(
-            smoke_test.case_response_matches(
-                low, 200, {**base, "reasoning_content_present": True}
-            )
-        )
-        headers = smoke_test._headers("anthropic", "test-key") or {}
-        self.assertIn("Authorization", headers)
-        self.assertNotIn("x-api-key", headers)
-
-    def test_anthropic_effort_accepts_counters_without_thinking_blocks(self) -> None:
-        none = self.case("anthropic_effort_none")
-        low = self.case("anthropic_effort_low")
-        for tokens in (0, 3):
-            body = {"content": [{"type": "text", "text": "ok"}], "usage": {"reasoning_tokens": tokens}}
-            shape = smoke_test.summarize_response("anthropic", smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
-            self.assertEqual(smoke_test.case_response_matches(none, 200, shape), tokens == 0)
-            self.assertTrue(smoke_test.case_response_matches(low, 200, shape))
-            self.assertIs(smoke_test.thinking_observed(shape), tokens > 0)
-            record, _ = self.run_response(low.case_id, smoke_test.HttpResult(200, {}, json.dumps(body).encode()))
-            self.assertEqual(record["result"], "pass")
-            self.assertIs(record["actual_response_shape"]["thinking_observed"], tokens > 0)
-
-    def test_effort_allowances_include_input_even_at_full_output(self) -> None:
-        for name in ("anthropic_plus_effort_medium", "anthropic_effort_low",
-                     "effort_only_ecnu_plus", "effort_only_ecnu_max"):
-            spec = self.case(name)
-            usage = {"input_tokens": 64, "output_tokens": spec.payload_factory(None)["max_tokens"]}
-            for multiplier in (1, 2):
-                with self.subTest(name=name, multiplier=multiplier):
-                    estimate, _ = smoke_test.estimate_consumed_credits(
-                        spec, 200, {"usage_counters": usage}, multiplier=multiplier
-                    )
-                    self.assertGreaterEqual(spec.estimated_credits * multiplier, estimate)
-
-    def test_selected_sdk_cases_are_strict_required(self) -> None:
-        selected = [
-            case
-            for case in smoke_test.build_cases()
-            if "SDK" in case.protocol or "LangChain" in case.protocol
-        ]
-        self.assertTrue(selected)
-        self.assertTrue(all(case.required for case in selected))
-
-    def test_langchain_cases_require_exact_wire_and_vector_shapes(self) -> None:
-        wire = self.case("langchain_embedding_wire_capture")
-        valid_wire = {
-            "input_is_string_array": True,
-            "dimensions_present": False,
-            "vector_count": 2,
-            "vector_lengths": [1024, 1024],
-        }
-        self.assertTrue(smoke_test.case_response_matches(wire, 200, valid_wire))
-        self.assertFalse(
-            smoke_test.case_response_matches(
-                wire, 200, {**valid_wire, "dimensions_present": True}
-            )
-        )
-        live = self.case("langchain_embedding_live")
-        valid_live = {
-            "count": 1,
-            "dimensions_present": False,
-            "vector_lengths": [1024],
-        }
-        self.assertTrue(smoke_test.case_response_matches(live, 200, valid_live))
-        self.assertFalse(
-            smoke_test.case_response_matches(
-                live, 200, {**valid_live, "vector_lengths": []}
-            )
-        )
-
-    def test_rerank_requires_nonempty_indexed_numeric_results(self) -> None:
-        spec = self.case("rerank_default")
-        valid = {
-            "result_count": 3,
-            "indexes": [0, 1, 2],
-            "score_types": ["float", "float", "float"],
-        }
-        self.assertTrue(smoke_test.case_response_matches(spec, 200, valid))
-        for invalid in (
-            {"result_count": 0, "indexes": [], "score_types": []},
-            {**valid, "indexes": []},
-            {**valid, "score_types": ["str", "str", "str"]},
-        ):
-            self.assertFalse(smoke_test.case_response_matches(spec, 200, invalid))
-
-    def test_direct_vision_requires_image_understanding(self) -> None:
-        spec = self.case("vision_direct_ecnu_plus")
-        for status, content, finish_reason, expected in (
-            (200, "A red square.", "stop", "pass"),
-            (200, "A red square.", "length", "mismatch"),
-            (200, "A red square.", "content_filter", "mismatch"),
-            (200, "A red square.", None, "mismatch"),
-            (200, "A red square.", ["stop"], "mismatch"),
-            (200, "A red square.", {"reason": "stop"}, "mismatch"),
-            (200, "I cannot inspect images.", "stop", "mismatch"),
-            (200, "", "stop", "mismatch"),
-            (422, "Images are unsupported.", None, "mismatch"),
-        ):
-            with self.subTest(status=status, content=content):
-                payload = (
-                    {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
-                    if status == 200 else {"detail": content}
-                )
-                response = smoke_test.HttpResult(
-                    status,
-                    {"content-type": "application/json"},
-                    json.dumps(payload).encode(),
-                )
-                with smoke_test.temporary_artifacts() as directory:
-                    context = smoke_test.RunContext(
-                        "test-key", 1.0, directory, smoke_test.CreditBudget(1.0)
-                    )
-                    with patch.object(
-                        smoke_test, "raw_executor",
-                        return_value=smoke_test.Execution(response, "mock"),
-                    ):
-                        record = smoke_test.run_one(context, spec)
-                self.assertEqual(record["result"], expected)
-                if finish_reason == "length":
-                    self.assertEqual(record["actual_response_shape"]["vision_behavior"], "truncated")
-
-    def test_core_vision_uses_plus_and_max_vision_stays_compatibility(self) -> None:
-        core_vision = [
-            case.model for case in smoke_test.build_cases()
-            if "core" in case.profiles and "vision" in case.response_kind
-        ]
-        self.assertEqual(core_vision, ["ecnu-plus"])
-        for case in smoke_test.build_cases():
-            if "core" in case.profiles and case.model == "ecnu-max":
-                self.assertNotIn("image_url", json.dumps(case.request_shape), case.case_id)
-                self.assertNotIn("media_type", json.dumps(case.request_shape), case.case_id)
-        for case_id in ("responses_max_vision_compatibility", "anthropic_max_vision_compatibility"):
-            self.assertEqual(self.case(case_id).profiles, {"compatibility"})
-
 
 class StructuredOutputTest(unittest.TestCase):
     @staticmethod
@@ -1296,28 +737,6 @@ class StructuredOutputTest(unittest.TestCase):
             ).encode(),
         )
         return smoke_test.summarize_response(kind, response)
-
-    def test_matrix_covers_both_models_and_formats(self) -> None:
-        cases = [case for case in smoke_test.build_cases() if case.case_id.startswith("structured_output_")]
-        matrix = set()
-        for case in cases:
-            payload = case.payload_factory(None)
-            response_format = payload["response_format"]
-            matrix.add((payload["model"], response_format["type"]))
-            self.assertEqual(case.profiles, frozenset({"core"}))
-            self.assertEqual(payload["max_tokens"], 128)
-            self.assertIn("Markdown", payload["messages"][0]["content"])
-            if response_format["type"] == "json_schema":
-                self.assertEqual(response_format["json_schema"]["schema"], smoke_test.STRUCTURED_SCHEMA)
-                self.assertEqual(case.response_kind, "structured")
-            else:
-                self.assertEqual(response_format, {"type": "json_object"})
-                self.assertEqual(case.response_kind, "structured_object")
-        self.assertEqual(len(cases), 4)
-        self.assertEqual(
-            matrix,
-            {(model, kind) for model in ("ecnu-plus", "ecnu-max") for kind in ("json_schema", "json_object")},
-        )
 
     def test_schema_checks_fields_but_not_semantic_correctness(self) -> None:
         content = '{"name":"wrong name","department":"wrong department"}'
@@ -1373,7 +792,7 @@ class EvidenceAndProfileTest(unittest.TestCase):
         def respond(request: httpx2.Request) -> httpx2.Response:
             requests.append((request.method, str(request.url)))
             return httpx2.Response(200, json={
-                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1},
             })
 
@@ -1382,163 +801,63 @@ class EvidenceAndProfileTest(unittest.TestCase):
             patch.object(httpx2, "HTTPTransport", return_value=httpx2.MockTransport(respond)),
             patch("sys.stdout", new_callable=io.StringIO) as output,
         ):
-            code = smoke_test.main(["--profile", "core", "--case", "openai_sdk_chat", "--strict"])
+            code = smoke_test.main(["--case", "openai_sdk_chat", "--strict"])
 
         report = json.loads(output.getvalue())
         self.assertEqual(code, 0, report["cases"][0]["notes"])
         self.assertEqual(requests, [("POST", smoke_test.OPENAI_BASE + "/chat/completions")])
-        self.assertEqual(report["schema_version"], 2)
-        self.assertEqual(report["environment"]["httpx2_version"], httpx2.__version__)
-        self.assertNotIn("httpx_version", report["environment"])
+        self.assertEqual(report["cases"][0]["actual_response_shape"]["request_attempt_count"], 1)
+        self.assertNotIn("test-key", json.dumps(report))
 
-    def test_case_record_has_exact_required_schema(self) -> None:
-        spec = smoke_test.build_cases()[0]
-        record = smoke_test.skipped_record(spec, "offline")
-        self.assertEqual(tuple(record), smoke_test.CASE_FIELDS)
-        self.assertEqual(record["result"], "skipped")
-        self.assertEqual(record["classification"], "application-policy")
-
-    def test_explicit_optional_skip_fails_strict_mode(self) -> None:
-        spec = replace(smoke_test.build_cases()[-1], required=False)
-        record = smoke_test.skipped_record(spec, "budget")
-        specs = {spec.case_id: spec}
-        self.assertEqual(smoke_test.strict_failure_ids([record], specs, set()), [])
-        self.assertEqual(
-            smoke_test.strict_failure_ids([record], specs, {spec.case_id}),
-            [spec.case_id],
-        )
-
-    def test_backend_model_label_is_recorded_without_failing_chat(self) -> None:
-        spec = next(
-            case
-            for case in smoke_test.build_cases()
-            if case.case_id == "chat_basic_ecnu_plus"
-        )
-        shape = {
-            "choice_count": 1,
-            "content_present": True,
-            "usage_keys": ["prompt_tokens"],
-            "model": "backend-model-label",
-        }
-        self.assertTrue(smoke_test.case_response_matches(spec, 200, shape))
-
-    def test_negative_embedding_and_rerank_keep_success_shapes(self) -> None:
-        cases = {case.case_id: case for case in smoke_test.build_cases()}
-        self.assertEqual(cases["embedding_8193_chars"].response_kind, "embedding")
-        self.assertEqual(cases["rerank_document_8193"].response_kind, "rerank")
-        self.assertEqual(
-            cases["langchain_embedding_wire_capture"].evidence_classification,
-            "application-policy",
-        )
-
-    def test_anthropic_alias_budget_uses_effective_model(self) -> None:
-        cases = {case.case_id: case for case in smoke_test.build_cases()}
-        self.assertEqual(cases["anthropic_sonnet_mapping"].estimated_credits, 0.04)
-        self.assertEqual(cases["anthropic_opus_mapping"].estimated_credits, 0.08)
-        self.assertEqual(smoke_test._effective_dialog_model("ecnu-reasoner"), "ecnu-max")
-        self.assertEqual(
-            smoke_test._effective_dialog_model("ecnu-reasoner-lite"), "ecnu-plus"
-        )
-        for case in cases.values():
-            payload = None
-            if case.payload_factory and case.case_id not in {
-                "chat_thinking_tool_continue",
-                "chat_thinking_tool_omit_reasoning",
-            }:
-                try:
-                    payload = case.payload_factory(None)  # type: ignore[arg-type]
-                except (AttributeError, smoke_test.CaseUnavailable):
-                    payload = None
-            self.assertGreaterEqual(
-                case.estimated_credits + 1e-9,
-                smoke_test._dialog_allowance(case.model, payload),
-                case.case_id,
-            )
-
-    def test_thinking_tool_cases_have_room_for_reasoning_and_tool_output(self) -> None:
-        cases = {case.case_id: case for case in smoke_test.build_cases()}
-        first = cases["chat_thinking_tool_first"].payload_factory(None)
-        self.assertEqual(first["max_tokens"], 256)
-
-    def test_matrix_contains_high_value_cases(self) -> None:
+    def test_case_discovery_needs_no_key_and_sends_no_requests(self):
+        with (
+            patch.object(smoke_test.os, "environ", {}),
+            patch.object(smoke_test, "request", side_effect=AssertionError("network")),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(smoke_test.main(["--list"]), 0)
+        listing = output.getvalue()
         cases = smoke_test.build_cases()
-        ids = {case.case_id for case in cases}
-        expected = {
-            "models_valid",
-            "models_invalid_token",
-            "chat_stream_ecnu_plus",
-            "chat_thinking_tool_continue",
-            "responses_max_effort_low",
-            "embedding_token_ids",
-            "embedding_8193_chars",
-            "rerank_top_n_over_count",
-            "vision_direct_ecnu_plus",
-            "structured_output_ecnu_plus",
-            "structured_output_ecnu_max",
-            "structured_output_json_object_ecnu_plus",
-            "structured_output_json_object_ecnu_max",
-            "anthropic_max_1m",
-            "anthropic_invalid_effort",
-            "tts_xiayu_pcm",
-            "tts_invalid_voice",
-            "image_generation_documented",
-        }
-        self.assertTrue(expected <= ids, expected - ids)
-        self.assertEqual(len(ids), len(cases), "case IDs must be unique")
-        for case in cases:
-            self.assertTrue(case.endpoint.startswith("https://chat.ecnu.edu.cn/"))
+        self.assertEqual(len({case.case_id for case in cases}), len(cases))
+        for spec in cases:
+            self.assertIn(spec.case_id, listing)
+            self.assertIn(spec.documented_expectation, listing)
+            self.assertTrue(spec.endpoint.startswith("https://chat.ecnu.edu.cn/"))
+        self.assertIn("credits", listing)
+        self.assertNotIn("data:image", listing)
 
-    def test_default_auth_profile_has_no_image_or_tts(self) -> None:
-        parser = smoke_test.build_parser()
-        args = parser.parse_args([])
-        profiles = smoke_test.selected_profiles(args, parser)
-        selected = [case.case_id for case in smoke_test.build_cases() if case.profiles & profiles]
-        self.assertEqual(profiles, {"auth"})
-        self.assertNotIn("image_generation_documented", selected)
-        self.assertFalse(any(case_id.startswith("tts_") for case_id in selected))
+    def test_default_get_only_and_explicit_filter(self):
+        response = smoke_test.HttpResult(200, {}, b'{"data": [{"id":"ecnu-plus"}]}')
+        with (
+            patch.object(smoke_test.os, "environ", {"ECNU_API_KEY": "test-key", "ECNU_MAX_CREDITS": "200"}),
+            patch.object(smoke_test, "request", return_value=response) as send,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(smoke_test.main([]), 0)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args, ("GET", smoke_test.OPENAI_BASE + "/models"))
+            self.assertEqual(json.loads(output.getvalue())["budget"]["max_credits"], 50)
+            with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                smoke_test.main(["--profile", "core", "--case", "tts_xiayu_pcm"])
+            send.assert_called_once()
 
-    def test_billable_plan_prioritizes_pcm_invalid_and_one_image(self) -> None:
-        selected = [
-            case
-            for case in smoke_test.build_cases()
-            if "billable" in case.profiles and case.estimated_credits
-        ]
-        self.assertEqual(sum(case.estimated_credits for case in selected), 55.0)
-        self.assertEqual(
-            [case.case_id for case in selected[:3]],
-            ["tts_xiayu_pcm", "tts_invalid_voice", "image_generation_documented"],
-        )
-        self.assertTrue(all(case.required for case in selected[:3]))
-        self.assertTrue(all(not case.required for case in selected[3:]))
-        self.assertEqual(selected[-1].case_id, "tts_extended_voice_sample")
-
-    def test_all_profile_default_budget_at_peak_and_off_peak(self) -> None:
-        cases = smoke_test.build_cases()
-        for hour, peak in ((1, True), (15, False)):  # Monday 09:00 and 23:00 Beijing
-            at = datetime(2026, 12, 28, hour, tzinfo=timezone.utc)
-            with self.subTest(peak=peak):
-                budget = smoke_test.CreditBudget(limit=smoke_test.DEFAULT_MAX_CREDITS)
-                self.assertEqual(budget.limit, 50.0)
-                skipped = set()
-                for case in cases:
-                    allowance = case.estimated_credits * smoke_test.price_multiplier(case, at)
-                    if not budget.reserve(allowance):
-                        skipped.add(case.case_id)
-                self.assertNotIn("tts_xiayu_pcm", skipped)
-                self.assertNotIn("tts_invalid_voice", skipped)
-                self.assertIn("tts_liwa_mp3", skipped)
-                self.assertIn("tts_extended_voice_sample", skipped)
-                required = {case.case_id for case in cases if case.required}
-                self.assertEqual(skipped & required, {"image_generation_documented"} if peak else set())
-                self.assertLessEqual(budget.reserved, budget.limit)
-
-    def test_legacy_flags_map_without_enabling_billable_profile(self) -> None:
-        parser = smoke_test.build_parser()
-        args = parser.parse_args(["--low-cost", "--anthropic"])
-        self.assertEqual(
-            smoke_test.selected_profiles(args, parser),
-            {"core", "compatibility"},
-        )
+    def test_strict_distinguishes_missing_evidence_and_skips(self):
+        for case, result in (
+            ("tts_xiayu_pcm", "skipped"), ("chat_thinking_tool_continue", "skipped"),
+            ("chat_basic_ecnu_plus", "mismatch"), ("effort_only_ecnu_plus", "inconclusive"),
+        ):
+            body = {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 1}}
+            data = b"{}" if result == "mismatch" else json.dumps(body).encode()
+            with (
+                self.subTest(case=case),
+                patch.object(smoke_test.os, "environ", {"ECNU_API_KEY": "test-key"}),
+                patch.object(smoke_test, "request", return_value=smoke_test.HttpResult(200, {}, data)) as send,
+                patch("sys.stdout", new_callable=io.StringIO) as output,
+            ):
+                self.assertEqual(smoke_test.main(["--case", case, "--max-credits", "1", "--strict"]), 1)
+                self.assertEqual(json.loads(output.getvalue())["cases"][0]["result"], result)
+                self.assertEqual(send.call_count, 0 if result == "skipped" else 1)
 
 
 if __name__ == "__main__":

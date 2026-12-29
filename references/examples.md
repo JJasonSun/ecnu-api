@@ -139,17 +139,13 @@ with open(image_path, "rb") as source:
 if not 200 <= response.status_code < 300:
     raise requests.HTTPError(f"Image edit failed with HTTP {response.status_code}", response=response)
 body = response.json()
-if not isinstance(body, dict) or body.get("err_message"):
-    raise RuntimeError("Image edit failed; no output accepted")
-items = body.get("data")
+items = body.get("data") if isinstance(body, dict) and not body.get("err_message") else None
 if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
     raise RuntimeError("Expected one edited image")
 encoded = items[0].get("b64_json")
 if not isinstance(encoded, str) or not encoded:
     raise RuntimeError("Image edit returned no image bytes")
 edited_bytes = base64.b64decode(encoded, validate=True)
-if not edited_bytes:
-    raise RuntimeError("Image edit returned empty image bytes")
 ```
 
 Decode the bytes with the application's image loader and inspect the result
@@ -192,10 +188,8 @@ while it applies.
 import os
 import requests
 
-if not isinstance(questions, dict) or not 1 <= len(questions) <= 64:
-    raise ValueError("Expected 1 to 64 questions keyed by ID")
-if state is None:
-    raise ValueError("state must not be null")
+if state is None or not isinstance(questions, dict) or not 1 <= len(questions) <= 64:
+    raise ValueError("Provide one state and 1 to 64 questions keyed by ID")
 response = requests.post(
     "https://chat.ecnu.edu.cn/open/api/v1/systemone",
     headers={"Authorization": f"Bearer {os.environ['ECNU_API_KEY']}"},
@@ -204,27 +198,21 @@ response = requests.post(
     allow_redirects=False,
 )
 if not 200 <= response.status_code < 300:
-    raise RuntimeError(f"Decision request failed with HTTP {response.status_code}; inspect detail or error")
+    raise RuntimeError(f"Decision request failed with HTTP {response.status_code}")
 body = response.json()
 answers = body.get("answers") if isinstance(body, dict) else None
 if not isinstance(answers, dict) or set(answers) != set(questions):
     raise RuntimeError("Answers do not match the submitted question IDs")
 for question_id, answer in answers.items():
-    if not isinstance(answer, dict):
-        raise RuntimeError(f"Invalid answer for question {question_id}")
+    if not isinstance(answer, dict) or answer.get("type") != questions[question_id]["type"]:
+        raise RuntimeError(f"Unexpected answer type for {question_id}")
     probabilities = answer.get("probabilities")
     values = list(probabilities.values()) if isinstance(probabilities, dict) else []
     confidence = answer.get("confidence")
-    if (
-        answer.get("type") != questions[question_id]["type"]
-        or not values
-        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in values)
-        or abs(sum(values) - 1) > 1e-3
-        or not isinstance(confidence, (int, float))
-        or isinstance(confidence, bool)
-        or abs(confidence - max(values)) > 1e-3
-    ):
-        raise RuntimeError(f"Invalid answer for question {question_id}")
+    if not values or not all(type(v) in (int, float) and 0 <= v <= 1 for v in [*values, confidence]):
+        raise RuntimeError(f"Invalid probabilities for {question_id}")
+    if abs(sum(values) - 1) > 1e-3 or abs(confidence - max(values)) > 1e-3:
+        raise RuntimeError(f"Inconsistent probabilities for {question_id}")
 ```
 
 ## Thinking and tool history

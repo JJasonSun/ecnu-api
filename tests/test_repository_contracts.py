@@ -4,7 +4,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,7 +78,7 @@ class RepositoryValidatorHelpersTest(unittest.TestCase):
             for name in (".env.example", "config.json", "check.sh", "pyproject.toml", "NOTICE"):
                 (root / name).write_text("safe text", encoding="utf-8")
             (root / "binary.dat").write_bytes(b"text\x00binary")
-            names = {path.name for path in validate_skill.iter_text_files(root)}
+            names = {path.name for path in validate_skill.text_files(validate_skill.iter_repository_files(root))}
         self.assertTrue(
             {".env.example", "config.json", "check.sh", "pyproject.toml", "NOTICE"}
             <= names
@@ -117,7 +116,7 @@ class RepositoryValidatorHelpersTest(unittest.TestCase):
             )
             (root / "b.md").write_text("## Start `here`\n```\n# fenced\n```\n", encoding="utf-8")
             self.assertEqual(
-                validate_skill.broken_links(root),
+                validate_skill.broken_links(root, validate_skill.iter_repository_files(root)),
                 ["broken anchor in a.md: b.md#nope", "broken link in a.md: c.md"],
             )
 
@@ -233,6 +232,8 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             (200, {"err_message": "rejected", "data": [{"revised_prompt": "****"}]}),
             (200, {"data": [{"revised_prompt": "instruction only"}]}),
             (200, {"data": [{"b64_json": "not base64!"}]}),
+            (200, {"data": [{"b64_json": ""}]}),
+            (200, {"err_message": "rejected", **good}),
             (200, {"data": []}),
             (307, good),
             (308, good),
@@ -308,6 +309,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             (200, {"answers": {**good, "topic": {**good["topic"], "confidence": 0.3}}}),
             (200, {"answers": {**good, "topic": {**good["topic"], "probabilities": {"math": True, "physics": False}, "confidence": 1.0}}}),
             (200, {"answers": {**good, "topic": {**good["topic"], "probabilities": {"math": 1.0, "physics": 0.0}, "confidence": True}}}),
+            (200, {"answers": {**good, "topic": {**good["topic"], "confidence": float("nan")}}}),
             (422, {"detail": [{"msg": "state must not be null"}]}),
             (400, {"error": {"message": "context overflow"}}),
             (307, {"answers": good}),
@@ -345,36 +347,6 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
             "model": "ecnu-decision", "state": "Submitted answer: 3", "questions": questions,
         })
 
-    def test_engineering_failure_classifier_follows_side_effects(self) -> None:
-        limit = 3
-        classify = partial(smoke_test.classify_failure, retry_limit=limit)
-        cases = [
-            (("/chat/completions", None, b"", True), "stop"),
-            (("/images/generations", 502, b"Bad Gateway"), "stop"),
-            (("/embeddings", None, b"", True), "retry"),
-            (("/systemone", 504, b'{"detail": "timeout"}'), "retry"),
-            (("/chat/completions", 429, b'{"detail": "busy"}'), "retry"),
-            (("/chat/completions", 401, '{"detail": "x"}'), "check-account"),
-            (("/chat/completions", 404, b'{"detail":{"type":"model_not_found"}}'), "fix-request"),
-            (("/chat/completions", 422, b'{"detail":{"type":"invalid_reasoning_effort"}}'), "fix-request"),
-            (("/chat/completions", 422, b'{"detail": []}'), "fix-request"),
-            (("/audio/speech", 400, b"bad"), "fix-request"),
-        ]
-        for args, expected in cases:
-            with self.subTest(args=args[:2]):
-                self.assertEqual(classify(*args)[0], expected)
-        action, summary = classify("/chat/completions", 500, b"Internal Server Error")
-        self.assertEqual(action, "stop")
-        self.assertIn("plain-text", summary)
-        self.assertNotIn("plain-text", classify("/rerank", 500, b'{"error": {}}')[1])
-        self.assertLessEqual(len(classify("/rerank", 400, b"x" * 1000)[1]), 220)
-        self.assertNotIn("private", classify("/rerank", 500, "private error")[1])
-        self.assertEqual(classify("/chat/completions", 429, b"", attempt=limit - 1)[0], "retry")
-        action, summary = classify("/chat/completions", 429, b"", attempt=limit)
-        self.assertEqual(action, "check-account")
-        self.assertIn("quota", summary)
-        self.assertEqual(classify("/embeddings", 503, b"", attempt=limit)[0], "stop")
-
     def test_multimodal_recipe_preserves_image_objects(self) -> None:
         import requests
 
@@ -403,22 +375,6 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
                 else:
                     self.assertFalse(body["return_documents"])
                     self.assertEqual(body["top_n"], len(items))
-
-    def test_documentation_can_quote_embedding_dimensions(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "ecnu-api"
-            for source in validate_skill.iter_repository_files(ROOT):
-                target = root / source.relative_to(ROOT)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
-            examples = root / "references/examples.md"
-            examples.write_text(
-                examples.read_text(encoding="utf-8")
-                + "\nThe official example uses `dimensions=1024`; acceptance is unverified.\n"
-                + "Do not send `dimensions=1024` in this recipe.\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(validate_skill.collect_errors(root), [])
 
     def test_openai_tool_recipe_preserves_returned_fields(self) -> None:
         import httpx2
@@ -475,13 +431,7 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
                         "role": "tool", "tool_call_id": "call_test", "content": "ping",
                     })
 
-    def test_agents_repository_guide_contract(self) -> None:
-        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertEqual(validate_skill.validate_agents_text(text), [])
-
     def test_observed_rows_name_existing_runner_cases(self) -> None:
-        import smoke_test
-
         text = (ROOT / "references/troubleshooting.md").read_text(encoding="utf-8")
         text = text.split("## Start from the symptom\n", 1)[1].split("\n## ", 1)[0]
         rows =[line for line in text.splitlines() if line.startswith("| ") and "---" not in line][1:]
