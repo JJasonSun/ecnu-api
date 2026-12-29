@@ -1,9 +1,23 @@
 # ECNU API Agent Skill
 
-[English](#english) · 中文
+中文 · [English](#english)
 
 面向华东师范大学大模型开放平台（ChatECNU）的非官方 Agent Skill。
-帮助编程 Agent 发现可用能力、适配现有项目，并排查 SDK、官方说明和实际服务之间的差异。
+结合官方文档和接口实测，帮助编程 Agent 选择模型与接口、减少多余调用、排查接入问题。
+
+## 能帮你做什么
+
+**作业截图分类**
+
+> 用 `$ecnu-api` 帮我选接口。128 份作业截图要分别判断有无标题、属于哪个学科，只有少数需要解释。要调用几次？
+
+[`ecnu-decision`](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html) 可以直接看图，省去 OCR。每份作业一次请求回答两题，共 **128 次**。需要解释时再调用对话模型。
+
+**课件搜索排序**
+
+> 文本检索能找到相关课件，但图表页排名靠后。用 `$ecnu-api` 看看能否让截图参与排序。只分析，不调用 API。
+
+可以保留文本索引，让 [`ecnu-rerank-vl`](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html) 根据截图重排候选页。若目标页没进入候选集，重排也找不回它，需要先调整检索方式。
 
 ## 安装与使用
 
@@ -11,23 +25,26 @@
 npx skills add JJasonSun/ecnu-api
 ```
 
-用 `npx skills update -p ecnu-api` 更新项目安装的版本，全局安装则将 `-p` 换成 `-g`。
+安装后，在支持 Skills 的 Agent 中试用上面的提示词。项目内更新用 `npx skills update -p ecnu-api`，全局更新将 `-p` 换成 `-g`。
 
-> 用 $ecnu-api 看看学校有哪些接口适合给学生反馈分类，只有少数结果需要生成解释。
-
-> 用 $ecnu-api 检查现有检索项目。保留文本索引，看看能否让候选页的图片参与排序。只分析，不调用 API。
-
-接入代码可以离线编写。保留客户端现有的凭据配置。示例和实测脚本通过 `ECNU_API_KEY` 读取密钥。
+分析方案、编写代码无需密钥。保留客户端现有的凭据配置。示例和实测脚本从 `ECNU_API_KEY` 读取令牌，联网调用可能消耗额度。
 请勿在对话或仓库中暴露密钥、私人输入和原始响应。
 
-## 官方文档与项目实践
+## 官方文档与实测验证
 
-[官方文档](https://developer.ecnu.edu.cn/vitepress/llm/model.html)定义平台支持的接口。
-[Skill 入口](SKILL.md)按任务指向相应页面和本地经验。
+| 想确认什么 | 去哪里看 |
+|---|---|
+| 平台支持什么 | 从 [Skill 入口](SKILL.md) 按任务查找[官方文档](https://developer.ecnu.edu.cn/vitepress/llm/model.html) |
+| 接口实测表现如何 | 查看[带日期的记录和复现用例](references/troubleshooting.md) |
+| 当前项目为什么出错 | 对照[接入示例](references/examples.md)，检查客户端实际发出的请求和收到的响应 |
 
-- [模型选择](references/models.md)说明不同能力如何配合，以及何时可以省去额外调用。
-- [接入示例](references/examples.md)和[工程实践](references/engineering.md)覆盖协议差异、计费和请求失败后的处理。
-- [迁移检查](references/audit.md)和[排障](references/troubleshooting.md)帮助定位已有项目中的问题。实测观察附日期和复现用例，维护约定见 [AGENTS.md](AGENTS.md)。
+在 Skill 目录运行以下命令，无需密钥即可离线查看用例、检查目的和预估额度。
+
+```bash
+python scripts/smoke_test.py --list
+```
+
+[模型选择](references/models.md) · [工程实践](references/engineering.md) · [迁移检查](references/audit.md) · [维护约定](AGENTS.md)
 
 本社区项目与华东师范大学无隶属关系，未获学校官方背书。
 
@@ -36,26 +53,47 @@ npx skills add JJasonSun/ecnu-api
 ## English
 
 An unofficial Agent Skill for the ECNU / ChatECNU LLM Open Platform.
-Discover available capabilities, adapt an existing application and diagnose
-differences between SDK behavior, ECNU documentation and the live service.
+It uses ECNU docs and live test results to help coding agents choose models and endpoints, avoid unnecessary calls and debug integrations.
+
+### What it helps with
+
+**Classifying assignment screenshots**
+
+> I need to check for a title and identify the subject of each of 128 assignments from screenshots. Only a few need explanations. Use `$ecnu-api` to suggest an endpoint and estimate the call count.
+
+[`ecnu-decision`](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html) reads images directly, so you can skip OCR. Ask both questions in one request per assignment for **128 Decision calls**. Use Chat only for explanations.
+
+**Ranking lecture slides**
+
+> Text search finds the right slides, but those with charts rank low. Use `$ecnu-api` to see if screenshots could help. No live calls.
+
+Keep the text index and use [`ecnu-rerank-vl`](https://developer.ecnu.edu.cn/vitepress/llm/api/rerank.html) to rerank slides by screenshot. It only sees the candidates you send. If the right slide is missing, improve retrieval first.
+
+### Install and use
 
 ```bash
 npx skills add JJasonSun/ecnu-api
 ```
 
-Run `npx skills update -p ecnu-api` for a project install. Use `-g` for a global install.
+Try the prompts above in an agent that supports Skills. Run `npx skills update -p ecnu-api` to update a project install. Use `-g` for a global install.
 
-> Use $ecnu-api to classify feedback with a fixed set of labels. Only a few cases need a written explanation.
+Planning and coding need no key. Keep the client's credential settings. Examples and live checks read `ECNU_API_KEY` and can consume credits.
+Keep credentials, private inputs and raw responses out of chat and Git.
 
-> Use $ecnu-api to check whether images could improve ranking while keeping our existing text index. No live calls.
+### Documentation and verification
 
-Write code offline. Keep the client's credential settings. Examples and live checks
-read `ECNU_API_KEY`. Keep credentials, private inputs and raw responses out of chat and Git.
+| Question | Where to look |
+|---|---|
+| What does ECNU support? | Follow the [skill's task guide](SKILL.md) to the [official docs](https://developer.ecnu.edu.cn/vitepress/llm/model.html). |
+| What happened in testing? | See [dated observations and reproducible checks](references/troubleshooting.md). |
+| Why is my integration failing? | Compare the client's actual request and response with the [examples](references/examples.md). |
 
-[ECNU documentation](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
-defines supported behavior. [Start here](SKILL.md) for [model choices](references/models.md),
-[recipes](references/examples.md), [engineering tradeoffs](references/engineering.md),
-[migrations](references/audit.md) and [dated observations](references/troubleshooting.md)
-with reproducible checks. See [maintainer guidance](AGENTS.md).
+Run this in the skill directory to see what each check tests and its estimated cost in credits. It works offline without a key.
+
+```bash
+python scripts/smoke_test.py --list
+```
+
+[Model choices](references/models.md) · [Engineering](references/engineering.md) · [Migration checks](references/audit.md) · [Maintainer guide](AGENTS.md)
 
 This community project is independent of East China Normal University and has no official endorsement.
