@@ -17,7 +17,7 @@ npx skills add JJasonSun/ecnu-api
 
 > 用 $ecnu-api 检查现有检索项目。保留文本索引，看看能否让候选页的图片参与排序。只分析，不调用 API。
 
-接入代码可以离线编写。实际调用时通过环境变量 `ECNU_API_KEY` 或项目的密钥管理工具配置凭据。
+接入代码可以离线编写。保留客户端现有的凭据配置。示例和实测脚本通过 `ECNU_API_KEY` 读取密钥。
 请勿在对话或仓库中暴露密钥、私人输入和原始响应。
 
 ## 官方文档与项目实践
@@ -49,8 +49,8 @@ Run `npx skills update -p ecnu-api` for a project install. Use `-g` for a global
 
 > Use $ecnu-api to check whether images could improve ranking while keeping our existing text index. No live calls.
 
-Write code offline. Configure `ECNU_API_KEY` or the project's secret manager for
-live calls. Keep credentials, private inputs and raw responses out of chat and Git.
+Write code offline. Keep the client's credential settings. Examples and live checks
+read `ECNU_API_KEY`. Keep credentials, private inputs and raw responses out of chat and Git.
 
 [ECNU documentation](https://developer.ecnu.edu.cn/vitepress/llm/model.html)
 defines supported behavior. [Start here](SKILL.md) for [model choices](references/models.md),

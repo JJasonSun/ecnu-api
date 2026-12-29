@@ -31,9 +31,9 @@ See the [SDK examples](examples.md#openai-sdk).
   [PCM](https://developer.ecnu.edu.cn/vitepress/llm/api/audio.html) needs
   `Content-Rate`, `Content-Channels` and `Content-Bits` from the response.
 - For plain Chat text, require nonempty text, `finish_reason=stop` and
-  `[DONE]` on a stream. An error event overrides HTTP 200 and `[DONE]`.
-  An error after text has started can still cost credits. A disconnect
-  leaves the outcome unknown. Do not automatically resend in either case.
+  `[DONE]` on a stream. An SSE error marks partial text as incomplete even
+  with HTTP 200 and `[DONE]`. A charge is still possible. Without usage,
+  record cost as unknown. After an error or disconnect, do not automatically resend.
 - For [structured output](https://developer.ecnu.edu.cn/vitepress/llm/api/structuredoutput.html),
   check completion before parsing and validating the raw JSON.
 - For thinking, check `usage.reasoning_tokens` and the corresponding

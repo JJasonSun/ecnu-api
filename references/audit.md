@@ -1,9 +1,6 @@
 # Checking an existing ECNU integration
 
-Follow the actual client, protocol, model and outgoing payload. Use the checks
-relevant to the requested change. For a review, report concrete consequences
-and uncertainties at the affected call sites. For a requested fix, preserve
-working behavior and test the change in the user's project.
+Check the protocol, model and payload the client actually sends.
 
 | Look for | What can change the decision |
 |---|---|
@@ -17,6 +14,5 @@ working behavior and test the change in the user's project.
 | Parallel workers or scheduled batches | Compare total in-flight calls across processes and keys with [user/model caps](engineering.md#concurrency). Check [peak rates](engineering.md#cost) in Beijing time. |
 | Personal token serving multiple users, exposed credentials or sensitive data | Check [token scope and data handling](engineering.md#credentials-and-data) before deployment. |
 
-For an uncertain platform behavior, identify the smallest relevant
-[check](troubleshooting.md#run-a-live-check) and follow the existing
-[authorization scope](../SKILL.md#connection-and-execution).
+For unresolved behavior, choose a [targeted check](troubleshooting.md#run-a-live-check)
+within the [authorized scope](../SKILL.md#connection-and-execution).

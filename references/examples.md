@@ -37,10 +37,13 @@ print(text)
 
 ## LangChain embeddings
 
-[ECNU](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html) expects
-strings. Disable LangChain's token-ID conversion. Its example sets `dimensions`
-on the small model, but the parameter table reserves it for VL. Omit the field
-and verify the returned vectors. This example uses `langchain-openai` with OpenAI 3.x.
+For input errors, check that LangChain sends strings. With `langchain-openai`
+and OpenAI 3.x, set `check_embedding_ctx_length=False` to prevent tokenization.
+[ECNU's parameter table](https://developer.ecnu.edu.cn/vitepress/llm/api/embedding.html)
+reserves `dimensions` for VL, so omit it on `ecnu-embedding-small` in new code.
+ECNU's LangChain example sets `dimensions=1024`. In a 2026-12-29 HTTP check,
+`embedding_array` returned 1024-dimensional vectors with and without this field.
+Setting `dimensions=2048` or sending token IDs (`embedding_token_ids`) returned HTTP 400.
 
 ```python
 import os
@@ -103,9 +106,10 @@ endpoint text limits even when the model context is larger. Check vector count,
 dimension and indexes. Base64 vectors encode little-endian float32 values.
 
 Map `results[].index` back to the candidates. Scores are model-specific.
-Returning documents can echo entire images. A 1024-dimensional VL vector
-cannot query a small-model index. Changing embedding models requires
-re-embedding. [Reranking alone](models.md#combining-capabilities) does not.
+Returning documents can echo entire images. [Reranking](models.md#combining-capabilities)
+needs no new index but only sees the candidates supplied. For missing pages,
+consider embedding images in a separate VL index. VL vectors cannot query a
+small-model index even at 1024 dimensions.
 
 ## Image generation and editing
 
@@ -155,11 +159,13 @@ before replacing any original.
 
 [Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html)
 uses `POST /systemone` under the OpenAI base. Check model assignment on 401.
-One request has one `state` and optional images. Up to 64 questions can ask
-about that same material (e.g. topic and urgency). For independent records
-with separate states, N records take N requests. Never divide the record count
-by 64. Give each ID its own `instructions`. A top-level instruction can be
-dropped. Use `noul` for yes/no.
+Budget N requests for N independent records that need separate states.
+Up to 64 questions share one state. Each question sees every image.
+`state` (text or an object) is required even for screenshots. Put the description
+there and image data only in the top-level `images` array as full base64 data URLs.
+
+Give each question its own `instructions`. The gateway drops top-level
+`instructions`. Use `noul` for yes/no. This example uses text alone.
 
 ```json
 {
@@ -175,10 +181,10 @@ dropped. Use `noul` for yes/no.
 }
 ```
 
-`noul` reports the probability of yes. A score is a probability-weighted
-zero-based index. Confidence is the maximum class probability. Validate
-thresholds against labelled data before acting on them. Check `gateway.requested_model`
-when the response shows a backend label.
+For yes/no, read `noul` (`probabilities.yes`). `confidence` is the largest
+class probability and can be high for a clear **no**. A score is a
+probability-weighted zero-based index. Validate thresholds against labelled
+data. Check `gateway.requested_model` when the response shows a backend label.
 
 Send the prepared `state` and `questions` above. Handle gateway `detail` and
 backend `error` separately. Only rely on [temporary free pricing](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
