@@ -220,8 +220,7 @@ for question_id, answer in answers.items():
 [Chat](https://developer.ecnu.edu.cn/vitepress/llm/thinking.html) uses `thinking.type`
 and [model-specific](models.md#current-model-snapshot) `reasoning_effort`.
 Pass extensions via OpenAI's `extra_body`. To keep thinking off, omit effort
-and explicitly disable thinking if the client injects defaults. Effort alone
-[can trigger reasoning](troubleshooting.md#start-from-the-symptom). The
+and explicitly disable thinking if the client injects defaults. The
 [alias](https://developer.ecnu.edu.cn/vitepress/llm/model.html) `ecnu-reasoner`
 enables thinking on Max.
 
@@ -231,6 +230,9 @@ maps `output_config.effort`. Both explicitly document `medium` as a valid
 input mapping to `high` on Plus when thinking is enabled. Leave it in place
 when that is the intent. Use `none` to disable thinking on these protocols.
 Acceptance alone cannot establish the effective tier.
+
+In [2026-12-29 tests](https://github.com/ECNU/EduWork-ECNU/issues/110),
+setting effort to `low` alone triggered thinking on Chat, Responses and Messages.
 
 For a tool exchange, append the complete actual assistant message before the
 matching tool results. ECNU documents preserving `reasoning_content` for

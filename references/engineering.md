@@ -38,7 +38,9 @@ See the [SDK examples](examples.md#openai-sdk).
   check completion before parsing and validating the raw JSON.
 - For thinking, check `usage.reasoning_tokens` and the corresponding
   `reasoning_tokens` under `completion_tokens_details` or `output_tokens_details`.
-  Missing evidence leaves reasoning unknown. Count repeated reports once.
+  Count repeated reports once. In [2026-12-29 tests](https://github.com/ECNU/EduWork-ECNU/issues/110),
+  ECNU Messages returned thinking blocks without a separate reasoning token
+  count. Treat a missing count as unknown, even when no thinking block appears.
   If input or output totals are missing, record the cost as unknown. The
   runner reserves an allowance for planning. Check the account for actual spend.
 
