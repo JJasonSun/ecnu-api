@@ -956,13 +956,35 @@ class PreflightMatcherTest(unittest.TestCase):
             self.assertEqual(disabled, {**only, "thinking": {"type": "disabled"}})
 
     def test_invalid_effort_checks_native_tiers_when_reported(self) -> None:
+        allowed = ["low", "medium", "high", "xhigh", "max"]
         for middle, expected in (("medium", False), ("high", True)):
-            payload = {"detail": {"native_allowed": ["low", middle, "xhigh"]}}
+            native = ["low", middle, "xhigh"]
+            payload = {"detail": {"allowed": allowed, "native_allowed": native}}
             response = smoke_test.HttpResult(422, {}, json.dumps(payload).encode())
             for tier in ("invalid", "medium", "max"):
                 spec = self.case(f"effort_{tier}_ecnu_plus")
                 shape = smoke_test.summarize_response(spec.response_kind, response)
+                self.assertEqual(shape["allowed"], allowed)
+                self.assertEqual(shape["native_allowed"], native)
                 self.assertEqual(smoke_test.case_response_matches(spec, 422, shape), expected)
+
+    def test_effort_lists_are_optional_and_redacted_independently(self) -> None:
+        for field, other in (("allowed", "native_allowed"), ("native_allowed", "allowed")):
+            payload = {"detail": {field: ["low", "test-key"], other: "invalid"}}
+            response = smoke_test.HttpResult(422, {}, json.dumps(payload).encode())
+            shape = smoke_test.summarize_response("chat", response, secrets=("test-key",))
+            self.assertEqual(shape[field], ["low", "[REDACTED_API_KEY]"])
+            self.assertNotIn(other, shape)
+            self.assertNotIn("test-key", json.dumps(shape))
+
+    def test_temperature_probe_flags_unexpected_acceptance_with_thinking_off(self) -> None:
+        case_id = "error_unsupported_parameter_value"
+        payload = self.case(case_id).payload_factory(None)
+        self.assertEqual(payload["temperature"], 2)
+        self.assertEqual(payload["thinking"], {"type": "disabled"})
+        for status, expected in ((400, "pass"), (422, "pass"), (200, "mismatch")):
+            record, _ = self.run_response(case_id, smoke_test.HttpResult(status, {}, b"{}"))
+            self.assertEqual(record["result"], expected)
 
     def test_effort_only_cases_treat_reasoning_tokens_as_thinking(self) -> None:
         def shape(usage):  # type: ignore[no-untyped-def]

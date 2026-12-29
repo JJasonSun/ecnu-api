@@ -1191,8 +1191,10 @@ def summarize_response(kind: str, response: HttpResult, *, secrets: Iterable[str
             "error_value_type": type(payload.get("error")).__name__ if isinstance(payload, dict) and "error" in payload else None,
         }
         detail = payload.get("detail") if isinstance(payload, dict) else None
-        if isinstance(detail, dict) and isinstance(detail.get("native_allowed"), list):
-            result["native_allowed"] = sanitize_value(detail["native_allowed"], secrets)
+        if isinstance(detail, dict):
+            for field in ("allowed", "native_allowed"):
+                if isinstance(detail.get(field), list):
+                    result[field] = sanitize_value(detail[field], secrets)
         if kind in {"vision", "vision_compat", "responses_vision_compat", "anthropic_vision_compat"}:
             result["vision_behavior"] = "reject"
         return result
@@ -2425,7 +2427,9 @@ def _vision_structured_error_cases() -> list[CaseSpec]:
         ("error_wrong_messages_type", {"model": "ecnu-plus", "messages": "wrong-type"}, (400, 422), "messages must be an array.", "valid"),
         ("error_invalid_token_post", _chat_payload("ecnu-plus"), (401,), "Invalid POST authentication is documented as 401.", "invalid"),
         ("error_unsupported_model", _chat_payload("definitely-not-an-ecnu-model"), (400, 404, 422), "Unsupported models return a bounded error.", "valid"),
-        ("error_unsupported_parameter_value", {**_chat_payload("ecnu-plus"), "temperature": 2}, (400, 422), "temperature outside 0 through 1 is unsupported.", "valid"),
+        ("error_unsupported_parameter_value",
+         {**_chat_payload("ecnu-plus"), "thinking": {"type": "disabled"}, "temperature": 2},
+         (400, 422), "temperature outside 0 through 1 is unsupported.", "valid"),
     ]
     for case_id, payload, statuses, expectation, headers_kind in error_rows:
         cases.append(
