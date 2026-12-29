@@ -158,19 +158,18 @@ before replacing any original.
 ## Structured decision
 
 [Decision](https://developer.ecnu.edu.cn/vitepress/llm/api/decision.html)
-uses `POST /systemone` under the OpenAI base. Check model assignment on 401.
-Budget N requests for N independent records that need separate states.
-Up to 64 questions share one state. Each question sees every image.
-`state` (text or an object) is required even for screenshots. Put the description
-there and image data only in the top-level `images` array as full base64 data URLs.
+uses `POST /systemone` under the OpenAI base. Send one record per request.
+Up to 64 questions share every image. Put `instructions` on each question.
+The gateway drops top-level instructions.
 
-Give each question its own `instructions`. The gateway drops top-level
-`instructions`. Use `noul` for yes/no. This example uses text alone.
+Use this object as `payload`. Screenshots still require `state` (text or an
+object). Add full base64 data URLs only at the top level with
+`payload["images"] = [image_data_url]`.
 
 ```json
 {
   "model": "ecnu-decision",
-  "state": "Submitted answer: ...",
+  "state": "Find the area of a 3 by 4 rectangle. Submitted answer: 3 × 4 = 12.",
   "questions": {
     "topic": {"type": "choice", "instructions": "Which subject is this?",
               "criteria": {"math": "Mathematics", "physics": "Physics"}},
@@ -181,25 +180,21 @@ Give each question its own `instructions`. The gateway drops top-level
 }
 ```
 
-For yes/no, read `noul` (`probabilities.yes`). `confidence` is the largest
-class probability and can be high for a clear **no**. A score is a
-probability-weighted zero-based index. Validate thresholds against labelled
-data. Check `gateway.requested_model` when the response shows a backend label.
-
-Send the prepared `state` and `questions` above. Handle gateway `detail` and
-backend `error` separately. Only rely on [temporary free pricing](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)
-while it applies.
+`choice` is the winning label, `noul` is `probabilities.yes`, and `score` is
+the probability-weighted zero-based index. `confidence` is the highest class
+probability, so a clear **no** can have high confidence.
 
 ```python
 import os
 import requests
 
-if state is None or not isinstance(questions, dict) or not 1 <= len(questions) <= 64:
+questions = payload.get("questions")
+if payload.get("state") is None or not isinstance(questions, dict) or not 1 <= len(questions) <= 64:
     raise ValueError("Provide one state and 1 to 64 questions keyed by ID")
 response = requests.post(
     "https://chat.ecnu.edu.cn/open/api/v1/systemone",
     headers={"Authorization": f"Bearer {os.environ['ECNU_API_KEY']}"},
-    json={"model": "ecnu-decision", "state": state, "questions": questions},
+    json=payload,
     timeout=190,  # the gateway itself times out at about 180 seconds
     allow_redirects=False,
 )
@@ -209,17 +204,22 @@ body = response.json()
 answers = body.get("answers") if isinstance(body, dict) else None
 if not isinstance(answers, dict) or set(answers) != set(questions):
     raise RuntimeError("Answers do not match the submitted question IDs")
-for question_id, answer in answers.items():
-    if not isinstance(answer, dict) or answer.get("type") != questions[question_id]["type"]:
-        raise RuntimeError(f"Unexpected answer type for {question_id}")
-    probabilities = answer.get("probabilities")
-    values = list(probabilities.values()) if isinstance(probabilities, dict) else []
-    confidence = answer.get("confidence")
+results = {}
+for key, answer in answers.items():
+    kind = questions[key]["type"]
+    if not isinstance(answer, dict) or answer.get("type") != kind or answer.get(kind) is None:
+        raise RuntimeError(f"Missing or mistyped answer for {key}")
+    probs, confidence = answer.get("probabilities"), answer.get("confidence")
+    values = probs.values() if isinstance(probs, dict) else []
     if not values or not all(type(v) in (int, float) and 0 <= v <= 1 for v in [*values, confidence]):
-        raise RuntimeError(f"Invalid probabilities for {question_id}")
+        raise RuntimeError(f"Invalid probabilities for {key}")
     if abs(sum(values) - 1) > 1e-3 or abs(confidence - max(values)) > 1e-3:
-        raise RuntimeError(f"Inconsistent probabilities for {question_id}")
+        raise RuntimeError(f"Inconsistent probabilities for {key}")
+    results[key] = answer[kind]
 ```
+
+Check `gateway.requested_model` for the alias, model assignment on 401,
+and `detail` or `error` for failures. Verify [current rates](https://developer.ecnu.edu.cn/vitepress/llm/limit.html).
 
 ## Thinking and tool history
 

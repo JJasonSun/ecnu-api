@@ -294,14 +294,17 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
         section = text.split("## Structured decision\n", 1)[1].split("\n## ", 1)[0]
         code, = re.findall(r"```python\n(.*?)\n```", section, re.S)
         example, = re.findall(r"```json\n(.*?)\n```", section, re.S)
-        questions = json.loads(example)["questions"]
+        payload = json.loads(example)
+        questions = payload["questions"]
+        image_data_url = "data:image/png;base64," + base64.b64encode(smoke_test.make_test_png()).decode()
+        add_image, = re.findall(r'`(payload\["images"\] = .*?)`', section)
         good = {
             "topic": {"type": "choice", "choice": "math", "probabilities": {"math": 0.7, "physics": 0.3}, "confidence": 0.7},
             "complete": {"type": "noul", "noul": 0.6, "probabilities": {"yes": 0.6, "no": 0.4}, "confidence": 0.6},
             "quality": {"type": "score", "score": 1.5, "probabilities": {"0": 0.1, "1": 0.3, "2": 0.6}, "confidence": 0.6},
         }
-        cases = [
-            (200, {"answers": good}),
+        failures = [
+            (200, {"answers": {**good, "complete": {k: v for k, v in good["complete"].items() if k != "noul"}}}),
             (200, {"answers": {"topic": good["topic"]}}),
             (200, {"answers": {**good, "topic": {**good["topic"], "probabilities": {"math": 0.7, "physics": 0.7}}}}),
             (200, {"answers": {**good, "complete": {**good["complete"], "type": "bool"}}}),
@@ -325,27 +328,31 @@ class CurrentRepositoryContractsTest(unittest.TestCase):
 
         with patch.object(os, "environ", {**os.environ, "ECNU_API_KEY": "test-key"}), \
                 patch("requests.adapters.HTTPAdapter.send", side_effect=send):
-            for index, (status, body) in enumerate(cases):
+            status, body = 200, {"answers": good}
+            for index, with_image in enumerate((False, True)):
+                with self.subTest(with_image=with_image):
+                    namespace = {"payload": payload.copy(), "image_data_url": image_data_url}
+                    if with_image:
+                        exec(add_image, namespace)
+                    exec(code, namespace)
+                    self.assertEqual(namespace["results"], {"topic": "math", "complete": 0.6, "quality": 1.5})
+            for index, (status, body) in enumerate(failures, start=2):
                 with self.subTest(case=index, status=status):
-                    namespace = {"state": "Submitted answer: 3", "questions": questions}
-                    if index == 0:
-                        exec(code, namespace)
-                    elif status != 200:
-                        with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
-                            exec(code, namespace)
-                    else:
-                        with self.assertRaises(RuntimeError):
-                            exec(code, namespace)
+                    with self.assertRaises(RuntimeError) as failed:
+                        exec(code, {"payload": payload.copy()})
+                    if status != 200:
+                        self.assertIn(f"HTTP {status}", str(failed.exception))
             for state, invalid in (("x", {}), ("x", {str(i): {} for i in range(65)}), (None, questions)):
                 with self.assertRaises(ValueError):
-                    exec(code, {"state": state, "questions": invalid})
-        self.assertEqual(len(sent), len(cases))
+                    exec(code, {"payload": {**payload, "state": state, "questions": invalid}})
+        self.assertEqual(len(sent), 2 + len(failures))
         request = sent[0]
         self.assertEqual(request.url, "https://chat.ecnu.edu.cn/open/api/v1/systemone")
         self.assertEqual(request.headers["Authorization"], "Bearer test-key")
-        self.assertEqual(json.loads(request.body), {
-            "model": "ecnu-decision", "state": "Submitted answer: 3", "questions": questions,
-        })
+        self.assertEqual(payload["model"], "ecnu-decision")
+        self.assertNotIn("images", payload)
+        self.assertEqual(json.loads(request.body), payload)
+        self.assertEqual(json.loads(sent[1].body), {**payload, "images": [image_data_url]})
 
     def test_multimodal_recipe_preserves_image_objects(self) -> None:
         import requests

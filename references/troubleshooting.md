@@ -7,11 +7,8 @@ private prompts or reasoning.
 
 ## Start from the symptom
 
-Each row links to the official docs or identifies a dated observation and
-its [runner case](#run-a-live-check). Dates use Asia/Shanghai, reports use UTC.
-The 2026-12-29 checks ran on Windows 11 (Python 3.14.2, OpenAI 3.76.1,
-Anthropic 2.25.0, langchain-openai 1.8.11) with [direct HTTP follow-ups](https://github.com/ECNU/EduWork-ECNU/issues/110)
-on macOS. Recheck after releases.
+Dates use Asia/Shanghai, reports use UTC. See the [direct HTTP comparisons](https://github.com/ECNU/EduWork-ECNU/issues/110)
+or rerun the relevant [case](#run-a-live-check) after platform changes.
 
 | Symptom | What is happening and what to do | Evidence |
 |---|---|---|
@@ -60,6 +57,8 @@ python scripts/smoke_test.py --case effort_only_ecnu_plus --case effort_disabled
   Count prior runs against the same user allowance.
 
 `pass` means the case expectation was met. A `mismatch` can reproduce a
-documented discrepancy. Inspect the status and shape. `inconclusive` means
-insufficient evidence and `skipped` means no request ran. `--strict` requires
-every selected case to pass. Keep sanitized reports under `.live-artifacts/`.
+documented discrepancy. `inconclusive` means insufficient evidence. For an
+expected 400 or 422, the runner checks `param` or a body validation path
+(`loc`) for the tested field. Error text alone is inconclusive. `skipped`
+means no request ran. `--strict` requires every selected case to pass.
+Keep sanitized reports under `.live-artifacts/`.

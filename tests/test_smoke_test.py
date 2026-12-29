@@ -496,6 +496,25 @@ class PreflightMatcherTest(unittest.TestCase):
         record, _ = self.run_response("error_unsupported_parameter_value", smoke_test.HttpResult(400, {}, b"oops"))
         self.assertEqual(record["result"], "mismatch")
 
+    def test_expected_rejection_needs_evidence_for_the_target_field(self):
+        for case, error, expected in (
+            ("error_unsupported_parameter_value", {"error": {"param": "model"}}, "inconclusive"),
+            ("effort_invalid_ecnu_plus", {}, "inconclusive"),
+            ("effort_invalid_ecnu_plus", {"detail": {"native_allowed": ["low", "high", "xhigh"]}}, "inconclusive"),
+            ("effort_invalid_ecnu_plus", {"detail": {"param": "reasoning_effort"}}, "pass"),
+            ("embedding_token_ids", {"error": {"param": "body.input.constrained-str, body.input.list[int]"}}, "pass"),
+            ("embedding_8193_chars", [], "inconclusive"),
+            ("embedding_8193_chars", {"error": {"param": "input_size"}}, "inconclusive"),
+            ("rerank_document_8193", {"detail": "invalid documents"}, "inconclusive"),
+            ("rerank_document_8193", {"detail": [{"loc": ["body", "documents", 0]}]}, "pass"),
+        ):
+            with self.subTest(case=case, error=error):
+                response = smoke_test.HttpResult(422, {}, json.dumps(error).encode())
+                record, _ = self.run_response(case, response)
+                self.assertEqual(record["result"], expected)
+                if expected == "inconclusive":
+                    self.assertIn(self.case(case).reject_param, record["notes"][0])
+
     def test_embedding_checks_both_vectors_and_indexes(self):
         encoded = base64.b64encode(bytes(4096)).decode()
         for vector, index, expected in (
@@ -543,6 +562,28 @@ class PreflightMatcherTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertFalse(smoke_test.case_response_matches(spec, 200, shape(payload)))
 
+        for key, wrong in (("topic", "physics"), ("complete", 0.2), ("quality", 0.8)):
+            field = answers[key]["type"]
+            missing = {k: v for k, v in answers[key].items() if k != field}
+            for answer in (missing, {**missing, field: wrong}, {**missing, field: True}):
+                with self.subTest(answer=answer):
+                    result = shape({**valid, "answers": {**answers, key: answer}})
+                    self.assertFalse(smoke_test.case_response_matches(spec, 200, result))
+
+        # A tied winner and a confident "no" are valid. Score keys can arrive out of order.
+        answers["topic"].update(probabilities={"math": 0.5, "physics": 0.5}, confidence=0.5, choice="physics")
+        answers["complete"].update(probabilities={"yes": 0.2, "no": 0.8}, noul=0.2)
+        answers["quality"]["probabilities"] = {"2": 0.8, "0": 0.1, "1": 0.1}
+        self.assertTrue(smoke_test.case_response_matches(spec, 200, shape(valid)))
+        for key, data in (
+            ("topic", {"probabilities": {"math": 0.5, "biology": 0.5}, "choice": "biology"}),
+            ("complete", {"probabilities": {"yes": 0, "no": 1}, "confidence": 1, "noul": -0.0001}),
+            ("quality", {"probabilities": {"0": 0, "1": 0, "2": 1}, "confidence": 1, "score": 2.0001}),
+        ):
+            with self.subTest(key=key, data=data):
+                result = shape({**valid, "answers": {**answers, key: {**answers[key], **data}}})
+                self.assertFalse(smoke_test.case_response_matches(spec, 200, result))
+
     def test_effort_controls_distinguish_chat_and_compatibility_inputs(self) -> None:
         for tier in ("low", "high", "xhigh"):
             spec = self.case("effort_" + tier + "_ecnu_plus")
@@ -576,7 +617,7 @@ class PreflightMatcherTest(unittest.TestCase):
         allowed = ["low", "medium", "high", "xhigh", "max"]
         for middle, expected in (("medium", False), ("high", True)):
             native = ["low", middle, "xhigh"]
-            payload = {"detail": {"allowed": allowed, "native_allowed": native}}
+            payload = {"detail": {"param": "reasoning_effort", "allowed": allowed, "native_allowed": native}}
             response = smoke_test.HttpResult(422, {}, json.dumps(payload).encode())
             for tier in ("invalid", "medium", "max"):
                 spec = self.case(f"effort_{tier}_ecnu_plus")
@@ -600,8 +641,12 @@ class PreflightMatcherTest(unittest.TestCase):
         self.assertEqual(payload["temperature"], 2)
         self.assertEqual(payload["thinking"], {"type": "disabled"})
         for status, expected in ((400, "pass"), (422, "pass"), (200, "mismatch")):
-            record, _ = self.run_response(case_id, smoke_test.HttpResult(status, {}, b"{}"))
+            body = b'{"error":{"param":"temperature"}}' if status != 200 else b"{}"
+            record, _ = self.run_response(case_id, smoke_test.HttpResult(status, {}, body))
             self.assertEqual(record["result"], expected)
+        for body in (b"{}", b'{"error":{"param":null,"message":"invalid temperature"}}'):
+            record, _ = self.run_response(case_id, smoke_test.HttpResult(400, {}, body))
+            self.assertEqual(record["result"], "inconclusive")
 
     def test_effort_only_cases_treat_reasoning_tokens_as_thinking(self) -> None:
         def shape(usage):  # type: ignore[no-untyped-def]
@@ -824,6 +869,10 @@ class EvidenceAndProfileTest(unittest.TestCase):
             self.assertIn(spec.documented_expectation, listing)
             self.assertTrue(spec.endpoint.startswith("https://chat.ecnu.edu.cn/"))
         self.assertIn("credits", listing)
+        self.assertIn("reservation", listing.lower())
+        self.assertIn("temporarily free", listing.lower())
+        for mode in ("omitted", "disabled"):
+            self.assertIn(f"reasoning_effort=low and thinking {mode}", listing)
         self.assertNotIn("data:image", listing)
 
     def test_default_get_only_and_explicit_filter(self):

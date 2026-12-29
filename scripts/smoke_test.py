@@ -129,9 +129,13 @@ class CaseSpec:
     response_kind: str
     documented_expectation: str
     profile: str = "core"
-    expected_statuses: tuple[int, ...] = (200,)
+    reject_param: str | None = None
     expect_thinking: bool | None = None
     executor: Callable[[RunContext, CaseSpec], Execution | SkipExecution] | None = None
+
+    @property
+    def expected_statuses(self) -> tuple[int, ...]:
+        return REJECTED if self.reject_param else (200,)
 
     @property
     def model(self) -> str | None:
@@ -688,11 +692,34 @@ def _summarize_rerank(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _decision_value_matches(answer: dict, probabilities: dict, question: dict) -> bool:
+    kind = question["type"]
+    value = answer.get(kind)
+    if kind == "choice":
+        return (
+            isinstance(value, str) and probabilities.keys() == question["criteria"].keys()
+            and probabilities.get(value) == max(probabilities.values())
+        )
+    if type(value) not in (int, float):
+        return False
+    if kind == "noul":
+        return (
+            probabilities.keys() == {"yes", "no"}
+            and 0 <= value <= 1 and abs(value - probabilities["yes"]) <= 1e-3
+        )
+    # Score keys are zero-based indexes, independent of JSON key order.
+    indexes = range(len(question["criteria"]))
+    if not 0 <= value <= len(indexes) - 1 or probabilities.keys() != {str(i) for i in indexes}:
+        return False
+    return abs(value - sum(i * probabilities[str(i)] for i in indexes)) <= 1e-3
+
+
 def _summarize_decision(payload: Mapping[str, Any]) -> dict[str, Any]:
     answers = payload.get("answers")
     items = answers if isinstance(answers, dict) else {}
     types: dict[str, Any] = {}
     probabilities_valid: dict[str, bool] = {}
+    answers_valid: dict[str, bool] = {}
     for question_id, answer in list(items.items())[:MAX_SANITIZED_ITEMS]:
         answer = answer if isinstance(answer, dict) else {}
         probabilities = answer.get("probabilities")
@@ -702,12 +729,16 @@ def _summarize_decision(payload: Mapping[str, Any]) -> dict[str, Any]:
             for value in values
         )
         confidence = answer.get("confidence")
-        types[str(question_id)] = answer.get("type")
-        probabilities_valid[str(question_id)] = (
+        types[question_id] = answer.get("type")
+        probabilities_valid[question_id] = (
             numeric
             and abs(sum(values) - 1) <= 1e-3
             and type(confidence) in (int, float) and 0 <= confidence <= 1
             and abs(confidence - max(values)) <= 1e-3
+        )
+        answers_valid[question_id] = (
+            probabilities_valid[question_id] and question_id in DECISION_QUESTIONS
+            and _decision_value_matches(answer, probabilities, DECISION_QUESTIONS[question_id])
         )
     gateway = payload.get("gateway")
     return {
@@ -715,6 +746,7 @@ def _summarize_decision(payload: Mapping[str, Any]) -> dict[str, Any]:
         "top_level_keys": sorted(payload.keys()),
         "answer_types": types,
         "probabilities_valid": probabilities_valid,
+        "answers_valid": answers_valid,
         "requested_model": _safe_model_label(gateway.get("requested_model")) if isinstance(gateway, dict) else None,
         "usage_keys": _usage_keys(payload),
         "usage_counters": _usage_counters(payload),
@@ -793,6 +825,22 @@ def _summarize_image(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _error_params(payload: dict) -> list[str]:
+    # ECNU can return a validation path such as body.input.constrained-str.
+    fields = set()
+    for key in ("error", "detail"):
+        issue = payload.get(key)
+        if isinstance(issue, dict) and isinstance(issue.get("param"), str):
+            root = re.split(r"[.\[,]", issue["param"].removeprefix("body."), maxsplit=1)[0]
+            fields.add(root)
+        elif isinstance(issue, list):
+            for item in issue:
+                loc = item.get("loc") if isinstance(item, dict) else None
+                if isinstance(loc, list) and len(loc) >= 2 and loc[0] == "body" and isinstance(loc[1], str):
+                    fields.add(loc[1])
+    return sorted(fields)
+
+
 def summarize_response(kind: str, response: HttpResult, *, secrets: Iterable[str] = ()) -> dict[str, Any]:
     """Summarize successful structure or one bounded sanitized error sample."""
     if response.transport_error:
@@ -817,6 +865,7 @@ def summarize_response(kind: str, response: HttpResult, *, secrets: Iterable[str
     if response.status >= 400:
         result = {
             "valid_json": payload is not None,
+            "error_params": sanitize_value(_error_params(payload), secrets) if isinstance(payload, dict) else [],
             "error_body_sample": bounded_error_sample(response.body, secrets),
             "detail_type": type(payload.get("detail")).__name__ if isinstance(payload, dict) and "detail" in payload else None,
             "error_top_level_keys": sorted(payload.keys()) if isinstance(payload, dict) else [],
@@ -908,7 +957,7 @@ def response_matches(kind: str, status: int | None, shape: Mapping[str, Any]) ->
             and shape.get("documents_present") == [False, False]
         )
     if kind == "decision":
-        validity = shape.get("probabilities_valid")
+        validity = shape.get("answers_valid")
         return (
             shape.get("answer_types") == DECISION_EXPECTED_TYPES
             and isinstance(validity, dict) and validity.keys() == DECISION_EXPECTED_TYPES.keys()
@@ -960,7 +1009,9 @@ def case_response_matches(spec: CaseSpec, status: int | None, shape: Mapping[str
     if status != 200:
         if not shape.get("valid_json"):
             return False
-        if spec.model == "ecnu-plus" and "reasoning_effort" in (spec.payload or {}) and "native_allowed" in shape:
+        if spec.reject_param not in shape.get("error_params", []):
+            return None
+        if spec.model == "ecnu-plus" and spec.reject_param == "reasoning_effort" and "native_allowed" in shape:
             tiers = shape["native_allowed"]
             return all(isinstance(tier, str) for tier in tiers) and set(tiers) == set(PLUS_CHAT_TIERS)
         return True
@@ -1208,7 +1259,7 @@ def _chat_cases() -> list[CaseSpec]:
         cases.append(CaseSpec(
             name, CHAT, {**_chat_payload(model, 256), "thinking": {"type": "enabled"}, "reasoning_effort": tier},
             "chat", f"Check {model} Chat effort {tier} with thinking enabled.",
-            expected_statuses=(200,) if supported else REJECTED,
+            reject_param=None if supported else "reasoning_effort",
             expect_thinking=True if supported else None,
         ))
     for model in (maximum, plus):
@@ -1216,7 +1267,7 @@ def _chat_cases() -> list[CaseSpec]:
             cases.append(CaseSpec(
                 f"effort_{mode}_{model.replace('-', '_')}", CHAT,
                 {**_chat_payload(model, 256), "reasoning_effort": "low", **extra},
-                "chat", f"Check that {model} does not think with effort and thinking "
+                "chat", f"Expect no thinking on {model} with reasoning_effort=low and thinking "
                         + ("omitted." if mode == "only" else "disabled."),
                 expect_thinking=False,
             ))
@@ -1238,20 +1289,20 @@ def _chat_cases() -> list[CaseSpec]:
         }, "responses", "Check that none disables thinking on Responses.", expect_thinking=False),
         CaseSpec("error_unsupported_parameter_value", CHAT, {
             **_chat_payload(plus), "thinking": {"type": "disabled"}, "temperature": 2,
-        }, "chat", "Reject temperature=2 with thinking disabled.", expected_statuses=REJECTED),
+        }, "chat", "Reject temperature=2 with thinking disabled.", reject_param="temperature"),
     ])
     return cases
 
 
 def _retrieval_cases() -> list[CaseSpec]:
     cases = []
-    for name, query, purpose, statuses in (
-        ("embedding_array", ["first text", "second text"], "Check two ordered 1024-dimensional vectors.", (200,)),
-        ("embedding_token_ids", [123, 456], "Reject token IDs as embedding input.", REJECTED),
-        ("embedding_8193_chars", "a" * 8193, "Reject input beyond 8192 characters.", REJECTED),
+    for name, query, purpose, reject_param in (
+        ("embedding_array", ["first text", "second text"], "Check two ordered 1024-dimensional vectors.", None),
+        ("embedding_token_ids", [123, 456], "Reject token IDs as embedding input.", "input"),
+        ("embedding_8193_chars", "a" * 8193, "Reject input beyond 8192 characters.", "input"),
     ):
         cases.append(CaseSpec(name, EMBEDDINGS, {"model": "ecnu-embedding-small", "input": query},
-                              "embedding", purpose, expected_statuses=statuses))
+                              "embedding", purpose, reject_param=reject_param))
     cases.extend([
         CaseSpec("rerank_top_two", RERANK, {
             "model": "ecnu-rerank", "query": "大学在哪里", "top_n": 2, "return_documents": False,
@@ -1259,7 +1310,7 @@ def _retrieval_cases() -> list[CaseSpec]:
         }, "rerank", "Check two indexed scores without echoed documents."),
         CaseSpec("rerank_document_8193", RERANK, {
             "model": "ecnu-rerank", "query": "a", "documents": ["a" * 8193],
-        }, "rerank", "Reject documents beyond 8192 characters.", expected_statuses=REJECTED),
+        }, "rerank", "Reject documents beyond 8192 characters.", reject_param="documents"),
     ])
     return cases
 
@@ -1270,7 +1321,7 @@ def _output_cases() -> list[CaseSpec]:
         CaseSpec("decision_three_types", OPENAI_BASE + "/systemone", {
             "model": "ecnu-decision", "state": "勾股定理：直角三角形两直角边的平方和等于斜边的平方。",
             "questions": DECISION_QUESTIONS,
-        }, "decision", "Check choice, noul and score probabilities for one state."),
+        }, "decision", "Check choice, noul and score against probabilities. Temporarily free. Reserve is for planning only."),
         CaseSpec("vision_direct_ecnu_plus", CHAT, {
             "model": "ecnu-plus", "max_tokens": 128,
             "messages": [{"role": "user", "content": [
@@ -1344,12 +1395,16 @@ def verdict(spec: CaseSpec, run: Execution, shape: Mapping[str, Any]) -> tuple[s
             return "inconclusive", "malformed or incomplete stream, no retry"
     matches = case_response_matches(spec, response.status, shape)
     if matches is None:
+        if spec.reject_param:
+            return "inconclusive", f"rejection does not identify {spec.reject_param}"
         if spec.response_kind == "vision":
             return "inconclusive", "unexpected description cannot establish whether the image reached the model"
         return "inconclusive", "missing reasoning evidence"
     if not matches:
-        if spec.model == "ecnu-plus" and "native_allowed" in shape and shape.get("valid_json"):
+        if spec.reject_param == "reasoning_effort" and spec.model == "ecnu-plus" and "native_allowed" in shape:
             return "mismatch", "reported native tiers differ from the documented Chat tiers"
+        if spec.response_kind == "decision" and shape.get("answers_valid"):
+            return "mismatch", "check Decision question IDs, answers, probabilities and requested model"
         if spec.expect_thinking is not None and response_matches(spec.response_kind, response.status, shape):
             return "mismatch", "observed reasoning differs from the documented thinking setting"
         return "mismatch", "required response structure or completion missing"
@@ -1442,10 +1497,10 @@ def main(argv: list[str] | None = None) -> int:
     start = datetime.now(timezone.utc)
     planned = sum(allowance(case, start) for case in selected)
     if args.list:
-        print("PROFILE        CASE                                   CREDITS   PURPOSE")
+        print("PROFILE        CASE                                   RESERVE   PURPOSE")
         for case in selected:
             print(f"{case.profile:14} {case.case_id:39} {allowance(case, start):7.5f}   {case.documented_expectation}")
-        print(f"Plan at current rates: {planned:.5f} credits. No requests sent.")
+        print(f"Planned reservation: {planned:.5f} credits. Actual charges may differ. No requests sent.")
         return 0
 
     api_key = os.environ.get("ECNU_API_KEY")
